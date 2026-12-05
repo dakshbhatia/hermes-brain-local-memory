@@ -1,0 +1,10 @@
+{
+  "name": "brain-local-memory",
+  "label": "Brain Local Memory",
+  "icon": "Brain",
+  "version": "0.1.0",
+  "tab": {"path": "/brain-local", "position": "after:memory"},
+  "slots": ["header-right"],
+  "entry": "index.js",
+  "api": "plugin_api.py"
+}
