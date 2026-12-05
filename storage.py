@@ -534,6 +534,97 @@ def retrospective_speaker(question):
     return intent["speaker"] if intent and intent["mode"] == "direct" else None
 
 
+# These requests ask for the prior assistant's actual answer on a named subject.
+# An ordinary present-tense question or a request for a new action uses normal inference.
+HISTORICAL_ANSWER = re.compile(
+    r"(?:what did you (?:say|tell me|suggest|recommend) (?:about|for|regarding)"
+    r"|(?:what was|(?:please )?repeat) your (?:earlier |previous |last )?(?:answer|reply|suggestion) "
+    r"(?:to|about|for|regarding)"
+    r"|(?:which|what) (?:time|slot|address|number|code|date|place|name|amount) did you "
+    r"(?:give me|suggest|recommend|mention) for) (.+)"
+)
+TOPIC_FILLER = frozenset("a an the my our that this your of for on at in to about".split())
+TOPIC_EXCLUSION = re.compile(
+    r"\b(?:and|or|but|unless|except|not|never|now|still|current|currently|latest|changed|completed|done|"
+    r"today|tomorrow|yesterday|promise|commitment)\b"
+)
+TOPIC_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def past_reply_topic(question):
+    if not isinstance(question, str) or len(question) > 280 or not question.isprintable():
+        return ()
+    request = re.sub(r"[?!.]$", "", question.strip().lower()).strip()
+    match = HISTORICAL_ANSWER.fullmatch(request)
+    if not match:
+        return ()
+    topic = match[1]
+    if not re.fullmatch(r"[^\W_][^\W_]*(?:[ '\-]+[^\W_]+)*", topic) or TOPIC_EXCLUSION.search(topic):
+        return ()
+    words = tuple(dict.fromkeys(w for w in TOPIC_TOKEN.findall(topic) if w not in TOPIC_FILLER))
+    return words if 2 <= len(words) <= 10 and any(len(w) >= 4 for w in words) else ()
+
+
+def _unique_past_reply(db, terms, session, generation):
+    active = db.execute(
+        "SELECT 1 FROM consent WHERE enabled=1 AND assistant_since IS NOT NULL AND generation=?",
+        (generation,),
+    ).fetchone()
+    if not active or not terms:
+        return None
+    # FTS finds candidate rows cheaply. Exact, whole topic words must occur in the
+    # sole prior owner question. A second candidate (even unanswered) is ambiguous.
+    expression = " AND ".join(f'"{word}"' for word in terms)
+    candidates = db.execute(
+        """SELECT m.id,m.session_id,m.text FROM memory_search JOIN memories m ON m.rowid=memory_search.rowid
+           WHERE memory_search MATCH ? AND m.session_id<>? AND m.speaker='human' AND m.replay_of IS NULL
+           AND NOT EXISTS (SELECT 1 FROM memories r WHERE r.owner_source=m.id AND r.session_id=m.session_id
+                           AND r.speaker='assistant' AND r.replay_of IS NOT NULL)
+           LIMIT 2""",
+        (expression, session),
+    ).fetchall()
+    if len(candidates) != 1:
+        return None
+    owner, prior_session, question = candidates[0]
+    if (
+        not question.rstrip().endswith("?")
+        or BRAIN_CREDENTIAL.search(question)
+        or ACTIVE_DISPLAY.search(question)
+        or not set(terms).issubset(TOPIC_TOKEN.findall(question.lower()))
+    ):
+        return None
+    replies = db.execute(
+        """SELECT id,text FROM memories WHERE owner_source=? AND session_id=? AND speaker='assistant'
+           AND replay_of IS NULL LIMIT 2""",
+        (owner, prior_session),
+    ).fetchall()
+    if len(replies) != 1:
+        return None
+    ref, body = replies[0]
+    if not body.strip() or len(body.encode()) > 420 or BRAIN_CREDENTIAL.search(body):
+        return None
+    return ref, body
+
+
+def past_reply_source(terms, session, generation):
+    with database() as db:
+        row = _unique_past_reply(db, terms, session, generation)
+    return row[0] if row else None
+
+
+def replay_past_reply(ref, terms, session, generation):
+    # The query, native relationship and consent are rechecked immediately before
+    # display, including after another matching question arrives during inference.
+    with database() as db:
+        row = _unique_past_reply(db, terms, session, generation)
+    if row is None or row[0] != ref:
+        return None
+    body = row[1]
+    if ACTIVE_DISPLAY.search(body):
+        return f"Hermes (assistant) · Earlier reply\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩"
+    return f"Hermes (assistant) · Earlier reply\n\n{body}\n\n⟨B-{ref}⟩"
+
+
 def promise_source(question, session, generation):
     speaker = retrospective_speaker(question)
     if speaker is None:

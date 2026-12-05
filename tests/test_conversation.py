@@ -461,6 +461,68 @@ class PersonalConversation(unittest.TestCase):
             with self.subTest(question=question):
                 self.assertIsNone(store.promise_source(question, "fresh", 1))
 
+    def test_earlier_answer_requires_one_prior_owner_question_and_its_exact_short_final(self):
+        store.change("approve_conversation", 0)
+        owner = "Which slot works for the lantern rehearsal?"
+        final = "Thursday, at three.\nUse the west entrance."
+        self.save(owner, final)
+        ref = store.source_id("first", "submission", "assistant")
+        terms = store.past_reply_topic("What time did you give me for the lantern rehearsal?")
+        self.assertEqual(terms, ("lantern", "rehearsal"))
+        self.assertEqual(store.past_reply_source(terms, "next", 1), ref)
+        self.assertEqual(
+            store.replay_past_reply(ref, terms, "next", 1),
+            f"Hermes (assistant) · Earlier reply\n\n{final}\n\n⟨B-{ref}⟩",
+        )
+        self.assertIsNone(store.past_reply_source(terms, "first", 1))
+        self.assertIsNone(store.past_reply_source(("lantern", "rehearsals"), "next", 1))
+        self.assertIsNone(store.past_reply_source(("lantern", "picnic"), "next", 1))
+        # A repeated archive lookup is not a second independent source for the historical question.
+        request = "What did you say about the lantern rehearsal?"
+        when = time.time()
+        _, generation = store.remember_turn("recall", "lookup", when, request)
+        store.remember_reply("recall", "lookup", when, generation, final, replay_of=ref)
+        self.assertEqual(store.past_reply_source(terms, "later", 1), ref)
+        # A genuine unanswered question can supersede the saved answer.
+        store.remember_turn("change", "question", time.time(), "Can the lantern rehearsal move upstairs?")
+        self.assertIsNone(store.past_reply_source(terms, "new", 1))
+        self.assertIsNone(store.replay_past_reply(ref, terms, "new", 1))
+
+    def test_past_answer_abstains_on_present_status_actions_unlinked_replies_and_invalid_scope(self):
+        for q in (
+            "Where is the marigold sculpture?",
+            "Please schedule the marigold sculpture.",
+            "What did you say about the marigold sculpture and notify Eli?",
+            "What did you say about the marigold sculpture now?",
+            "What was your earlier reply about the marigold sculpture? Is it done?",
+            "What did you say about the sculpture?",
+            "What did I say about the marigold sculpture?",
+        ):
+            with self.subTest(q=q):
+                self.assertFalse(store.past_reply_topic(q))
+        store.change("approve_conversation", 0)
+        question = "When is the marigold sculpture moving?"
+        terms = store.past_reply_topic("What was your earlier reply about the marigold sculpture?")
+        self.save(question, "Friday.", sid="legacy")
+        ref = store.source_id("legacy", "submission", "assistant")
+        with store.database() as db:
+            db.execute("UPDATE memories SET owner_source=NULL WHERE id=?", (ref,))
+        self.assertIsNone(store.past_reply_source(terms, "fresh", 1))
+        store.change("erase", 1)
+        store.change("approve_conversation", 2)
+        self.save(question, "lamp" * 110)
+        self.assertIsNone(store.past_reply_source(terms, "fresh", 3))
+        self.save("Which floor houses the iris collection?", "First floor.", sid="iris")
+        iris_terms = ("iris", "collection")
+        iris_ref = store.past_reply_source(iris_terms, "other", 3)
+        self.assertIsNotNone(iris_ref)
+        store.change("disable", 3)
+        self.assertIsNone(store.replay_past_reply(iris_ref, iris_terms, "other", 3))
+        store.change("approve", 4)
+        self.assertIsNone(store.past_reply_source(iris_terms, "other", 5))
+        store.change("erase", 5)
+        self.assertIsNone(store.original(iris_ref))
+
     def test_portable_promise_intent_board(self):
         cases = json.loads((ROOT / "tests/promise-intent-cases.json").read_text(encoding="utf-8"))
         for case in cases:

@@ -145,6 +145,7 @@ class PendingTurn:
     generation: int
     user_digest: bytes
     source_id: str | None
+    reply_topic: tuple[str, ...] = ()
     replay_digest: bytes | None = None
 
 
@@ -180,7 +181,12 @@ def register(ctx):
         context, generation = storage.remember_turn(session_id, saved_id, timestamp, user_message)
         if generation is not None and isinstance(turn_id, str) and 0 < len(turn_id) <= 512:
             key = (str(profile_scope().profile_dir), session_id, turn_id)
-            source = storage.promise_source(user_message, session_id, generation)
+            reply_topic = storage.past_reply_topic(user_message)
+            source = (
+                storage.past_reply_source(reply_topic, session_id, generation)
+                if reply_topic
+                else storage.promise_source(user_message, session_id, generation)
+            )
             with lock:
                 if len(pending) >= 256 and key not in pending:
                     del pending[next(iter(pending))]
@@ -190,6 +196,7 @@ def register(ctx):
                     generation,
                     hashlib.sha256(user_message.encode()).digest(),
                     source,
+                    reply_topic,
                 )
             if source is not None:
                 return (
@@ -207,11 +214,15 @@ def register(ctx):
         if turn is None or turn.source_id is None:
             return None
         try:
-            answer = storage.replay_promise(turn.source_id, turn.generation)
+            answer = (
+                storage.replay_past_reply(turn.source_id, turn.reply_topic, session_id, turn.generation)
+                if turn.reply_topic
+                else storage.replay_promise(turn.source_id, turn.generation)
+            )
         except (OSError, sqlite3.Error):
             answer = None
         if answer is None or ctx.redact_text(answer, force=True) != answer:
-            return "This saved promise is unavailable under the current memory settings."
+            return "This saved Original is unavailable under the current memory settings."
         with lock:
             if pending.get(key) is not turn:
                 return None
