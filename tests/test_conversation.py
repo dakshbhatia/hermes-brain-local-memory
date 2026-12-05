@@ -1,0 +1,221 @@
+"""Synthetic contract checks. Run with a supported Hermes Python installation."""
+
+import hashlib
+import importlib.util
+import os
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "brain_personal_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+)
+plugin = importlib.util.module_from_spec(SPEC)
+
+sys.modules[SPEC.name] = plugin
+SPEC.loader.exec_module(plugin)
+store = plugin.storage
+
+
+class PersonalConversation(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = patch.dict(os.environ, HERMES_HOME=self.temp.name)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def save(self, owner_text, final, sid="first", native="submission"):
+        now = time.time()
+        _, generation = store.remember_turn(sid, native, now, owner_text)
+        store.remember_reply(sid, native, now, generation, final)
+        return now
+
+    def ask(self, question, native="question"):
+        return store.remember("new-chat", native, time.time(), question)
+
+    def test_owner_and_assistant_promises_never_swap(self):
+        store.change("approve_conversation", 0)
+        owner = "I’ll label the velvet case."
+        reply = "A note for tomorrow. I’ll bring the brass calipers.\nMeet me by the workshop."
+        self.save(owner, reply)
+        human = self.ask("what did I say I’d do?")
+        assistant = self.ask("what did you say you’d do?", "other")
+        self.assertIn('User: "' + owner + '"', human)
+        self.assertNotIn("brass calipers", human)
+        self.assertIn("Hermes (assistant):", assistant)
+        self.assertIn(reply.replace("\n", "\\n"), assistant)
+        self.assertNotIn("velvet case", assistant)
+        ref = store.source_id("first", "submission", "assistant")
+        self.assertEqual(store.original(ref)["text"], reply)
+        self.assertEqual(store.original(ref)["role"], "assistant")
+        self.assertEqual(store.original(ref)["span"], [0, len(reply.encode())])
+        self.assertIn(f"⟨B-{ref}⟩", assistant)
+
+    def test_legacy_scope_retains_old_source_and_needs_fresh_approval(self):
+        text = "I will label the violet jar."
+        ref = hashlib.sha256(b"legacy\x00row").hexdigest()[:16]
+        with closing(store.private_db()) as db, db:
+            db.execute(
+                "CREATE TABLE consent(id INTEGER PRIMARY KEY,enabled INTEGER,generation INTEGER,since REAL)"
+            )
+            db.execute("INSERT INTO consent VALUES(1,1,7,0)")
+            db.execute(
+                "CREATE TABLE memories(id TEXT PRIMARY KEY,session_id TEXT,captured_at REAL,text TEXT)"
+            )
+            db.execute("INSERT INTO memories VALUES(?,?,?,?)", (ref, "legacy", 1.0, text))
+            db.execute(
+                "CREATE VIRTUAL TABLE memory_search USING fts5(text,content='',tokenize='unicode61')"
+            )
+            db.execute("INSERT INTO memory_search(rowid,text) VALUES(1,?)", (text,))
+        self.assertFalse(store.status()["include_replies"])
+        self.save("Only my text is enabled.", "I’ll leak this denied reply.")
+        self.assertFalse(any(x["role"] == "assistant" for x in store.recent()))
+        self.assertEqual(store.original(ref)["role"], "human")
+        self.assertIn(text, self.ask("what did I say I’d do?"))
+        self.assertFalse(self.ask("what did you say you’d do?", "no-history"))
+        now = time.time()
+        _, old = store.remember_turn("before", "upgrade", now, "An old open turn")
+        store.change("approve_conversation", 7)
+        store.remember_reply("before", "upgrade", now, old, "Late final")
+        self.save("A new turn.", "I’ll take the plum stone.", "after")
+        self.assertEqual(
+            [x["preview"] for x in store.recent() if x["role"] == "assistant"],
+            ["I’ll take the plum stone."],
+        )
+
+    def test_nonpromise_duplicates_revocation_and_erasure(self):
+        store.change("approve_conversation", 0)
+        sid = "first"
+        native = "one"
+        now = self.save("Which label?", "The label is heliotrope.", sid, native)
+        store.remember_reply(sid, native, now, 1, "A conflicting late final.")
+        self.assertFalse(store.remember_turn(sid, native, now, "An altered replay.")[1])
+        self.save("Which label?", "The label is heliotrope.", sid, "two")
+        self.assertEqual(len([x for x in store.recent() if x["role"] == "assistant"]), 2)
+        self.assertIn("heliotrope", self.ask("Which label did you mention?"))
+        started = time.time()
+        _, gen = store.remember_turn("live", "started", started, "Active question")
+        store.change("disable", 1)
+        store.change("approve_conversation", 2)
+        store.remember_reply("live", "started", started, gen, "Must stay out")
+        store.remember_reply("other profile", "absent", time.time(), 3, "Unbound")
+        self.assertEqual(len([x for x in store.recent() if x["role"] == "assistant"]), 2)
+        ref = store.source_id(sid, native, "assistant")
+        store.change("erase", 3)
+        self.assertIsNone(store.original(ref))
+        self.assertFalse(store.status()["enabled"])
+        with store.database() as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM memory_search WHERE memory_search MATCH 'heliotrope'"
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_long_assistant_promise_byte_span_matches_original(self):
+        store.change("approve_conversation", 0)
+        text = "🌿 " * 2000 + "\nI’ll find the terracotta compass.\n" + "生 " * 700
+        self.save("Invent a promise.", text)
+        answer = self.ask("what did you say you’d do?")
+        import re
+
+        a, b = map(int, re.search(r"UTF-8 bytes (\d+):(\d+)", answer).groups())
+        excerpt = text.encode()[a:b].decode()
+        self.assertIn("terracotta compass", excerpt)
+        self.assertGreater(a, 0)
+        self.assertLessEqual(b - a, 1152)
+        self.assertEqual(store.original(store.source_id("first", "submission", "assistant"))["text"], text)
+
+    def test_post_hook_requires_one_live_bound_foreground_turn(self):
+        store.change("approve_conversation", 0)
+        hooks = {}
+        ctx = SimpleNamespace(
+            register_hook=hooks.__setitem__,
+            redact_text=lambda text, force: "[redacted]" if "sensitive" in text else text,
+        )
+        plugin.register(ctx)
+        prompt = "Name the unusual object."
+        reply = "The object is a celluloid sun."
+        user = {"role": "user", "content": prompt, "platform_message_id": "owner-record"}
+        answer = {"role": "assistant", "content": reply, "reasoning_content": "hidden analysis"}
+        before = dict(
+            session_id="primary",
+            platform="cli",
+            sender_id=f"uid:{os.getuid()}",
+            turn_id="one",
+            user_message=prompt,
+            conversation_history=[user],
+        )
+        after = dict(
+            session_id="primary",
+            platform="cli",
+            turn_id="one",
+            user_message=prompt,
+            assistant_response=reply,
+            conversation_history=[user, answer],
+        )
+        other = Path(self.temp.name) / "other"
+        other.mkdir()
+        with patch.object(plugin, "foreground_message", return_value=("owner-record", time.time())):
+            hooks["post_llm_call"](**after)
+            hooks["pre_llm_call"](**{**before, "platform": "slack"})
+            hooks["post_llm_call"](**after)
+            self.assertFalse(store.recent())
+            hooks["pre_llm_call"](**before)
+            with patch.dict(os.environ, HERMES_HOME=str(other)):
+                hooks["post_llm_call"](**after)
+                self.assertFalse(store.recent())
+            hooks["post_llm_call"](**{**after, "turn_id": "other"})
+            hooks["post_llm_call"](**{**after, "session_id": "other"})
+            self.assertEqual(store.status()["count"], 1)
+            hooks["post_llm_call"](**after)
+            hooks["post_llm_call"](**after)
+            self.assertEqual(store.status()["count"], 2)
+            self.assertEqual(
+                store.original(store.source_id("primary", "owner-record", "assistant"))["text"], reply
+            )
+            self.assertNotIn("hidden analysis", str(store.recent()))
+            hooks["pre_llm_call"](**{**before, "turn_id": "two"})
+            hooks["post_llm_call"](
+                **{
+                    **after,
+                    "turn_id": "two",
+                    "assistant_response": "sensitive",
+                    "conversation_history": [user, dict(answer, content="sensitive")],
+                }
+            )
+            self.assertEqual(store.status()["count"], 2)
+
+    def test_only_final_visible_text_for_matching_submission(self):
+        head = {"role": "user", "platform_message_id": "mine"}
+        last = {"role": "assistant", "content": "A public final", "reasoning_content": "private chain"}
+        earlier = [
+            head,
+            {"role": "assistant", "content": "draft", "tool_calls": [{}]},
+            {"role": "tool", "content": "secret tool value"},
+        ]
+        self.assertEqual(plugin.final_text([*earlier, last], "mine", "A public final"), "A public final")
+        for altered in (
+            {"role": "tool"},
+            {"content": "wrong"},
+            {"tool_calls": [{}]},
+            {"channel": "analysis"},
+            {"finish_reason": "length"},
+        ):
+            self.assertIsNone(plugin.final_text([head, {**last, **altered}], "mine", "A public final"))
+        self.assertIsNone(
+            plugin.final_text([{**head, "platform_message_id": "other"}, last], "mine", "A public final")
+        )
+        hidden = "<think>private content</think>Response"
+        self.assertIsNone(plugin.final_text([head, dict(last, content=hidden)], "mine", hidden))
+
+
+if __name__ == "__main__":
+    unittest.main()

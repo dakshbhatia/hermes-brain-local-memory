@@ -1,4 +1,5 @@
 """Cited local memory from eligible foreground messages in the active Hermes profile."""
+
 import hashlib
 import math
 import os
@@ -20,10 +21,20 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     if not hasattr(os, "getuid"):
         return None
     owner = f"uid:{os.getuid()}"
-    if (platform != "cli" or sender_id != owner or parent_session_id or not isinstance(session_id, str)
-            or not LOCAL_SESSION.fullmatch(session_id) or not isinstance(history, list) or not history
-            or not isinstance(user_message, str) or not user_message.strip() or "\x00" in user_message
-            or user_message.lstrip().startswith("/") or len(user_message) > MAX_BYTES):
+    if (
+        platform != "cli"
+        or sender_id != owner
+        or parent_session_id
+        or not isinstance(session_id, str)
+        or not LOCAL_SESSION.fullmatch(session_id)
+        or not isinstance(history, list)
+        or not history
+        or not isinstance(user_message, str)
+        or not user_message.strip()
+        or "\x00" in user_message
+        or user_message.lstrip().startswith("/")
+        or len(user_message) > MAX_BYTES
+    ):
         return None
     try:
         if len(user_message.encode()) > MAX_BYTES:
@@ -39,15 +50,23 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     if not isinstance(data, dict) or set(data) != {"gateway_input_owner", "submission_id"}:
         return None
     native_id, submission = row.get("platform_message_id"), data.get("submission_id")
-    if (not isinstance(native_id, str) or not MESSAGE_ID.fullmatch(native_id)
-            or not isinstance(submission, str) or not MESSAGE_ID.fullmatch(submission)):
+    if (
+        not isinstance(native_id, str)
+        or not MESSAGE_ID.fullmatch(native_id)
+        or not isinstance(submission, str)
+        or not MESSAGE_ID.fullmatch(submission)
+    ):
         return None
     try:
         viewer = UUID(data["gateway_input_owner"])
         timestamp = row["timestamp"]
-        if (str(viewer) != data["gateway_input_owner"] or viewer.version != 5
-                or type(timestamp) not in (float, int) or not math.isfinite(timestamp)
-                or not 0 < timestamp <= time.time() + 2):
+        if (
+            str(viewer) != data["gateway_input_owner"]
+            or viewer.version != 5
+            or type(timestamp) not in (float, int)
+            or not math.isfinite(timestamp)
+            or not 0 < timestamp <= time.time() + 2
+        ):
             return None
     except (KeyError, ValueError, TypeError, AttributeError):
         return None
@@ -55,35 +74,64 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     # One-shot sessions also advertise platform "cli", but have source "oneshot".
     with open_persistence_reader(profile_scope().profile_dir) as reader:
         current = reader.sessions.get(session_id)
-    if current is None or current.source not in {"cli", "local"} or current.parent_session_id or current.user_id != owner:
+    if (
+        current is None
+        or current.source not in {"cli", "local"}
+        or current.parent_session_id
+        or current.user_id != owner
+    ):
         return None
     origin = current.origin or {}
-    if (origin.get("platform") != "local" or origin.get("chat_type") != "dm"
-            or origin.get("user_id") != owner or origin.get("chat_id") != session_id or origin.get("thread_id")):
+    if (
+        origin.get("platform") != "local"
+        or origin.get("chat_type") != "dm"
+        or origin.get("user_id") != owner
+        or origin.get("chat_id") != session_id
+        or origin.get("thread_id")
+    ):
         return None
     return native_id, timestamp
 
 
 def final_text(history, native_id, reply):
-    if not isinstance(reply,str) or not reply.strip() or len(reply)>MAX_BYTES or not isinstance(history,list) or not history:
+    if (
+        not isinstance(reply, str)
+        or not reply.strip()
+        or len(reply) > MAX_BYTES
+        or not isinstance(history, list)
+        or not history
+    ):
         return None
     try:
-        if len(reply.encode())>MAX_BYTES or "\x00" in reply:
+        if len(reply.encode()) > MAX_BYTES or "\x00" in reply:
             return None
     except UnicodeEncodeError:
         return None
     row = history[-1]
-    if (not isinstance(row,dict) or row.get("role")!="assistant" or row.get("content")!=reply
-            or row.get("tool_calls") or row.get("tool_call_id") or row.get("function_call")
-            or row.get("recipient") or row.get("channel") not in (None,"final")
-            or row.get("finish_reason") not in (None,"stop","end_turn","completed")):
+    if (
+        not isinstance(row, dict)
+        or row.get("role") != "assistant"
+        or row.get("content") != reply
+        or row.get("tool_calls")
+        or row.get("tool_call_id")
+        or row.get("function_call")
+        or row.get("recipient")
+        or row.get("channel") not in (None, "final")
+        or row.get("finish_reason") not in (None, "stop", "end_turn", "completed")
+    ):
         return None
-    if reply.strip() in {"NO_REPLY","[NO_REPLY]"} or re.search(r"</?(?:think(?:ing)?|reasoning|analysis|memory-context|tool_call)\b|<\|(?:channel|im_start)\|>",reply,re.I):
+    if reply.strip() in {"NO_REPLY", "[NO_REPLY]"} or re.search(
+        r"</?(?:think(?:ing)?|reasoning|analysis|memory-context|tool_call)\b|<\|(?:channel|im_start)\|>",
+        reply,
+        re.I,
+    ):
         return None
     # A tool loop can have intermediate assistant and tool rows.
     # Correlate the final row to the latest real user submission, never to an older turn.
-    owner = next((m for m in reversed(history[:-1]) if isinstance(m,dict) and m.get("role")=="user"),None)
-    if not owner or owner.get("platform_message_id")!=native_id:
+    owner = next(
+        (m for m in reversed(history[:-1]) if isinstance(m, dict) and m.get("role") == "user"), None
+    )
+    if not owner or owner.get("platform_message_id") != native_id:
         return None
     return reply
 
@@ -92,43 +140,75 @@ def register(ctx):
     pending = {}
     lock = Lock()
 
-    def before_model(session_id="", sender_id="", platform="", parent_session_id=None, turn_id="",
-                     user_message=None, conversation_history=None, **_):
-        if platform != "cli" or parent_session_id or not hasattr(os, "getuid") or sender_id != f"uid:{os.getuid()}":
+    def before_model(
+        session_id="",
+        sender_id="",
+        platform="",
+        parent_session_id=None,
+        turn_id="",
+        user_message=None,
+        conversation_history=None,
+        **_,
+    ):
+        if (
+            platform != "cli"
+            or parent_session_id
+            or not hasattr(os, "getuid")
+            or sender_id != f"uid:{os.getuid()}"
+        ):
             return None
         if not storage.status()["enabled"]:
             return None
-        admitted = foreground_message(session_id, sender_id, platform, parent_session_id,
-                                      user_message, conversation_history)
+        admitted = foreground_message(
+            session_id, sender_id, platform, parent_session_id, user_message, conversation_history
+        )
         if admitted is None or ctx.redact_text(user_message, force=True) != user_message:
             return None
         saved_id, timestamp = admitted
         context, generation = storage.remember_turn(session_id, saved_id, timestamp, user_message)
-        if generation is not None and isinstance(turn_id,str) and 0<len(turn_id)<=512:
-            key=(str(profile_scope().profile_dir),session_id,turn_id)
+        if generation is not None and isinstance(turn_id, str) and 0 < len(turn_id) <= 512:
+            key = (str(profile_scope().profile_dir), session_id, turn_id)
             with lock:
-                if len(pending)>=256 and key not in pending:
+                if len(pending) >= 256 and key not in pending:
                     del pending[next(iter(pending))]
-                pending[key]=(saved_id,timestamp,generation,hashlib.sha256(user_message.encode()).digest())
+                pending[key] = (
+                    saved_id,
+                    timestamp,
+                    generation,
+                    hashlib.sha256(user_message.encode()).digest(),
+                )
         return context or None
 
-    def after_model(session_id="", platform="", turn_id="", user_message=None, assistant_response=None, conversation_history=None, **_):
-        if platform!="cli" or not isinstance(turn_id,str) or not isinstance(session_id,str) or not isinstance(user_message,str):
+    def after_model(
+        session_id="",
+        platform="",
+        turn_id="",
+        user_message=None,
+        assistant_response=None,
+        conversation_history=None,
+        **_,
+    ):
+        if (
+            platform != "cli"
+            or not isinstance(turn_id, str)
+            or not isinstance(session_id, str)
+            or not isinstance(user_message, str)
+        ):
             return
-        key=(str(profile_scope().profile_dir),session_id,turn_id)
+        key = (str(profile_scope().profile_dir), session_id, turn_id)
         with lock:
-            claim=pending.pop(key,None)
+            claim = pending.pop(key, None)
         if claim is None:
             return
-        saved_id,timestamp,generation,digest=claim
+        saved_id, timestamp, generation, digest = claim
         try:
-            if hashlib.sha256(user_message.encode()).digest()!=digest:
+            if hashlib.sha256(user_message.encode()).digest() != digest:
                 return
         except UnicodeEncodeError:
             return
-        reply=final_text(conversation_history,saved_id,assistant_response)
-        if reply is not None and ctx.redact_text(reply,force=True)==reply:
-            storage.remember_reply(session_id,saved_id,timestamp,generation,reply)
+        reply = final_text(conversation_history, saved_id, assistant_response)
+        if reply is not None and ctx.redact_text(reply, force=True) == reply:
+            storage.remember_reply(session_id, saved_id, timestamp, generation, reply)
 
     ctx.register_hook("pre_llm_call", before_model)
     ctx.register_hook("post_llm_call", after_model)
