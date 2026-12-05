@@ -60,9 +60,6 @@ def database():
             if "speaker" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
                 db.execute("ALTER TABLE memories ADD COLUMN speaker TEXT NOT NULL DEFAULT 'human'")
                 db.execute("ALTER TABLE memories ADD COLUMN commitment INTEGER NOT NULL DEFAULT 0")
-                for ref, body in db.execute("SELECT id,text FROM memories"):
-                    if commitment_offset(body) is not None:
-                        db.execute("UPDATE memories SET commitment=1 WHERE id=?", (ref,))
             if "replay_of" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
                 db.execute("ALTER TABLE memories ADD COLUMN replay_of TEXT")
             db.execute(
@@ -80,6 +77,15 @@ def database():
                 db.execute("""CREATE VIRTUAL TABLE memory_search USING fts5(
                     text, content='memories', content_rowid='rowid', tokenize='porter unicode61')""")
                 db.execute("INSERT INTO memory_search(memory_search) VALUES('rebuild')")
+            db.execute("CREATE TABLE IF NOT EXISTS commitment_index_v2 (speaker TEXT PRIMARY KEY)")
+            enabled, replies = db.execute("SELECT enabled,assistant_since FROM consent WHERE id=1").fetchone()
+            if enabled:
+                for speaker in (("human", "assistant") if replies is not None else ("human",)):
+                    if db.execute("INSERT OR IGNORE INTO commitment_index_v2 VALUES(?)", (speaker,)).rowcount:
+                        for ref, body in db.execute(
+                            "SELECT id,text FROM memories WHERE speaker=? AND replay_of IS NULL", (speaker,)
+                        ):
+                            db.execute("UPDATE memories SET commitment=? WHERE id=?", (commitment_offset(body) is not None, ref))
             yield db
 
 
@@ -111,6 +117,7 @@ def change(action, generation):
         if action == "erase":
             db.execute("INSERT INTO memory_search(memory_search) VALUES('delete-all')")
             db.execute("DELETE FROM memories")
+            db.execute("DELETE FROM commitment_index_v2")
         now = time.time()
         db.execute(
             "UPDATE consent SET enabled=?,generation=generation+1,since=?,assistant_since=? WHERE id=1",
@@ -176,18 +183,19 @@ COMMITMENT = re.compile(
     re.I,
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-QUOTATION = re.compile(r'`[^`]*`|“[^”]*”|"[^"]*"')
+QUOTE_END = {'"': '"', '“': '”', '‘': '’', chr(96): chr(96)}
 EXAMPLE_INTRO = re.compile(r"\b(?:examples?|dialogue|sample|quoted text|quotation)\b[^.!?]*:\s*$", re.I)
+ATTRIBUTION = re.compile(r"\b(?:examples?|sample|dialogue|said|wrote|replied|quoted)\s*:", re.I)
 
 
 def commitment_offset(text):
-    """Return a first-person affirmative statement in ordinary prose, with its original offset."""
-    fence = None
+    """Locate a first-person promise in the speaker's prose, preserving its Original offset."""
+    fence = closing_quote = None
     offset = 0
     example = False
     for line in text.splitlines(keepends=True):
         marker = FENCE.match(line)
-        if marker:
+        if marker and not closing_quote:
             value = marker[1]
             if fence is None:
                 fence = value
@@ -195,17 +203,27 @@ def commitment_offset(text):
                 fence = None
         elif not line.strip():
             example = False
-        elif (
-            fence is None
-            and not line.lstrip().startswith((">", "“", '"'))
-            and not line.startswith(("    ", "\t"))
-        ):
-            if not example:
-                prose = QUOTATION.sub(lambda m: " " * len(m[0]), line)
-                match = COMMITMENT.search(prose)
-                if match:
-                    return offset + match.start("subject")
-            example = example or bool(EXAMPLE_INTRO.search(line))
+        elif fence is None and not line.lstrip().startswith(">") and not line.startswith(("    ", "\t")):
+            masked = []
+            for char in line:
+                if closing_quote:
+                    masked.append("#")
+                    if char == closing_quote:
+                        closing_quote = None
+                elif char in QUOTE_END:
+                    closing_quote = QUOTE_END[char]
+                    masked.append("#")
+                else:
+                    masked.append(char)
+            prose = "".join(masked)
+            attribution = ATTRIBUTION.search(prose)
+            if EXAMPLE_INTRO.search(prose) or (attribution and not prose[attribution.end():].strip()):
+                example = True
+            elif not example and not attribution:
+                for match in COMMITMENT.finditer(prose):
+                    punctuation = re.search(r"[.!?]", prose[match.end():])
+                    if not punctuation or punctuation[0] != "?":
+                        return offset + match.start("subject")
         offset += len(line)
     return None
 

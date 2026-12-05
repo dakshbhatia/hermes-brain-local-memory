@@ -204,6 +204,11 @@ class PersonalConversation(unittest.TestCase):
             "> I will keep the owl.",
             "He said “That is fine. I will deliver it.”",
             "An example:\nI’ll take the purple cart.",
+            "She wrote:\nI will water the moss.",
+            "The guide said: Yes. I will water the moss.",
+            "The note started “Dear friend,\nI will water the moss.\nYours.”",
+            "I will water the moss?",
+
         ]
         for n, final in enumerate(prose):
             self.save("Show an example.", final, native=str(n))
@@ -213,6 +218,21 @@ class PersonalConversation(unittest.TestCase):
         result = self.ask("what did you say you’d do?", "next")
         self.assertIn("Sure, I’ll take the amber chart.", result)
         self.assertNotIn("antique key", result)
+
+    def test_restores_older_promise_annotations_using_the_original_speaker_text(self):
+        store.change("approve_conversation", 0)
+        promise = "I will ring the “closing bell” tomorrow."
+        self.save("Any plans?", promise, native="real")
+        self.save("What did Mia write?", "She wrote:\nI will open the shed.", native="reported")
+        own = store.source_id("first", "real", "assistant")
+        reported = store.source_id("first", "reported", "assistant")
+        with closing(store.private_db()) as db, db:
+            db.execute("DELETE FROM commitment_index_v2")
+            db.execute("UPDATE memories SET commitment=(id=?)", (reported,))
+        self.assertEqual(store.promise_source("what did you say you’d do?", "next", 1), own)
+        self.assertIn(promise, store.replay_promise(own, 1))
+        self.assertIsNone(store.replay_promise(reported, 1))
+        self.assertEqual(store.original(reported)["text"], "She wrote:\nI will open the shed.")
 
     def test_native_bearer_is_excluded_from_both_speakers_and_legacy_recall(self):
         store.change("approve_conversation", 0)
