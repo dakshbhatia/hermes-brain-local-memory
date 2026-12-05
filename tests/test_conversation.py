@@ -320,6 +320,87 @@ class PersonalConversation(unittest.TestCase):
             self.assertNotIn(suffix, final)
             self.assertEqual(store.original(ref)["text"], original)
 
+    def test_short_answer_is_retrieved_via_verified_own_question_only(self):
+        store.change("approve_conversation", 0)
+        question = "When can we calibrate the quartz alidade?"
+        answer = "Thursday at 3 p.m."
+        self.save(question, answer, native="meeting")
+        self.save("When can we calibrate the brass compass?", "Friday at 9 a.m.", native="distractor")
+        ref = store.source_id("first", "meeting", "assistant")
+        self.assertEqual(store.original(ref)["in_reply_to"], store.source_id("first", "meeting", "human"))
+        context = self.ask("What did you say about calibrating the quartz alidade?")
+        self.assertIn('Hermes (assistant): "' + answer + '" ⟨B-' + ref + "⟩", context)
+        self.assertNotIn("Friday", context)
+        self.assertNotIn("User:", context)
+        neutral = self.ask("When are we calibrating the quartz alidade?", "neutral")
+        self.assertIn(answer, neutral)
+        self.assertNotIn(answer, self.ask("What did I say about the quartz alidade?", "owner"))
+        self.assertEqual(self.ask("What did you say about a crystalline seismograph?", "absent"), "")
+        self.assertNotIn(answer, self.ask("Can you recall quartz?", "weak-neutral"))
+        with store.database() as db:
+            db.execute("UPDATE memories SET owner_source=NULL WHERE id=?", (ref,))
+        self.assertNotIn(answer, self.ask("What did you say about the quartz alidade?", "no-link"))
+
+    def test_pair_does_not_disclose_an_overlong_answer_or_use_ineligible_user_scope(self):
+        store.change("approve_conversation", 0)
+        self.save("What do we know about cobalt azimuths?", "Long unrelated information. " * 70)
+        self.assertEqual(self.ask("What did you say about cobalt azimuths?"), "")
+        self.save("When will you move cobalt azimuths?", "This Saturday.", native="short")
+        store.change("disable", 1)
+        store.change("approve", 2)
+        self.assertEqual(self.ask("What did you say about cobalt azimuths?", "old-scope"), "")
+        self.assertNotIn("This Saturday.", self.ask("When will we move cobalt azimuths?", "neutral"))
+        with patch.dict(os.environ, HERMES_HOME=str(Path(self.temp.name) / "isolated")):
+            store.change("approve_conversation", 0)
+            self.assertEqual(self.ask("What did you say about cobalt azimuths?"), "")
+
+    def test_stemmed_matching_returns_the_best_verbatim_unicode_span(self):
+        store.change("approve_conversation", 0)
+        text = (
+            "The turbines are idle. "
+            + "潮 " * 2000
+            + "Later the astrolabes were recalibrated near the turbines. "
+            + "水 " * 1700
+        )
+        self.save("An instrument log.", text)
+        for i in range(8):
+            self.save("An unrelated subject.", "The turbines remain idle.", native=f"noise-{i}")
+        answer = self.ask("What did you say about recalibrating the astrolabe near turbines?")
+        first = next(line for line in answer.splitlines() if line.startswith("- "))
+        self.assertIn("the astrolabes were recalibrated", first)
+        self.assertNotIn("The turbines are idle.", first)
+        import json
+        import re
+
+        quoted, ref, start, end = re.fullmatch(
+            r"- Hermes \(assistant\): (.+) ⟨B-([0-9a-f]+)⟩ \[UTF-8 bytes (\d+):(\d+)\]", first
+        ).groups()
+        a, b = int(start), int(end)
+        self.assertEqual(store.original(ref)["text"].encode()[a:b].decode(), json.loads(quoted))
+        self.assertGreater(a, 0)
+        self.assertLessEqual(b - a, 1152)
+
+    def test_fts_migrates_legacy_citations_without_inventing_parents_and_erase_removes_terms(self):
+        with closing(store.private_db()) as db, db:
+            db.executescript("""CREATE TABLE consent(id INTEGER PRIMARY KEY,enabled INTEGER,generation INTEGER,since REAL,assistant_since REAL);
+                    INSERT INTO consent VALUES(1,1,3,0,0);
+                    CREATE TABLE memories(id TEXT PRIMARY KEY,session_id TEXT,captured_at REAL,text TEXT,speaker TEXT,commitment INTEGER,replay_of TEXT);
+                    INSERT INTO memories VALUES('0123456789abcdef','one',2,'The gears were lubricated.','assistant',0,NULL);
+                    CREATE VIRTUAL TABLE memory_search USING fts5(text,content='',tokenize='unicode61');
+                    INSERT INTO memory_search(rowid,text) VALUES(1,'The gears were lubricated.');""")
+        context = self.ask("What did you say about lubricating these gears?")
+        self.assertIn("⟨B-0123456789abcdef⟩", context)
+        self.assertNotIn("in_reply_to", store.original("0123456789abcdef"))
+        self.assertEqual(store.status()["generation"], 3)
+        store.change("erase", 3)
+        with store.database() as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM memory_search WHERE memory_search MATCH 'lubrication'"
+                ).fetchone()[0],
+                0,
+            )
+
     def test_only_final_visible_text_for_matching_submission(self):
         head = {"role": "user", "platform_message_id": "mine"}
         last = {"role": "assistant", "content": "A public final", "reasoning_content": "private chain"}

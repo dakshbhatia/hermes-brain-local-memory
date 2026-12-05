@@ -83,7 +83,8 @@
         h("input",{value:typed,"aria-label":"Brain citation",placeholder:"⟨B-…⟩",onChange:e=>setTyped(e.target.value)}),
         button("Open Original",()=>open(typed)),
         h("ul",null,rows.map(x=>h("li",{key:x.id},button("⟨B-"+x.id+"⟩ "+(x.role==="assistant"?"Hermes: ":"You: ")+x.preview,()=>open(x.id)))))),
-      source && h("section",null,h("h2",null,(source.role==="assistant"?"Hermes":"You")+" · Original ⟨B-"+source.id+"⟩"),h("pre",{style:{whiteSpace:"pre-wrap"}},source.text)),
+      source && h("section",null,h("h2",null,(source.role==="assistant"?"Hermes":"You")+" · Original ⟨B-"+source.id+"⟩"),h("pre",{style:{whiteSpace:"pre-wrap"}},source.text),
+        source.in_reply_to && button("Open the user’s message",()=>open(source.in_reply_to))),
       notice && h("p",{role:"status"},notice));
   }
   const registry = window.__HERMES_PLUGINS__;

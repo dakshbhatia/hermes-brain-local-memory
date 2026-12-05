@@ -42,6 +42,7 @@ def private_db():
 @contextmanager
 def database():
     with closing(private_db()) as db:
+        db.execute("PRAGMA temp_store = MEMORY")
         db.execute("PRAGMA secure_delete = ON")
         db.execute("BEGIN IMMEDIATE")
         with db:
@@ -66,9 +67,17 @@ def database():
                 "CREATE INDEX IF NOT EXISTS memories_commitments ON memories(speaker, commitment, captured_at DESC)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS memories_recent ON memories(captured_at DESC)")
-            db.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS memory_search USING fts5(text,content='',tokenize='unicode61')"
-            )
+            if "owner_source" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
+                db.execute("ALTER TABLE memories ADD COLUMN owner_source TEXT")
+                db.execute(
+                    "CREATE INDEX memories_owner_source ON memories(owner_source) WHERE owner_source IS NOT NULL"
+                )
+                # Only the derived search index changes. The immutable v0.1/v0.2 originals and
+                # citation IDs remain valid. Older replies have no proven parent and stay unlinked.
+                db.execute("DROP TABLE IF EXISTS memory_search")
+                db.execute("""CREATE VIRTUAL TABLE memory_search USING fts5(
+                    text, content='memories', content_rowid='rowid', tokenize='porter unicode61')""")
+                db.execute("INSERT INTO memory_search(memory_search) VALUES('rebuild')")
             yield db
 
 
@@ -116,21 +125,28 @@ def change(action, generation):
     return result
 
 
+QUERY_SCAFFOLD = frozenset(
+    "about again answer answered ask asked earlier exactly mention mentioned please previously recall remind remember said say tell told".split()
+)
+
+
 def words(text):
-    return {w for w in re.findall(r"[^\W_]+", text.casefold()) if len(w) > 2 and w not in STOP}
+    tokens = re.findall(r"[^\W_]+", text.casefold())
+    return list(
+        dict.fromkeys(
+            w
+            for w in tokens
+            if (len(w) > 2 or any(c.isdigit() for c in w)) and w not in STOP and w not in QUERY_SCAFFOLD
+        )
+    )[:24]
 
 
-def passage(original, terms, offset=None):
+def passage(original, offset=None):
     raw = original.encode()
     if len(raw) <= 1152:
         return original, 0, len(raw)
-    terms = sorted(terms, key=lambda term: (-len(term), term))
-    match = next(
-        (found for term in terms if (found := re.search(r"\b" + re.escape(term) + r"\b", original, re.I))),
-        None,
-    )
     if offset is None:
-        offset = match.start() if match else 0
+        offset = 0
     center = len(original[:offset].encode())
     start = max(0, min(len(raw) - 1152, center - 240))
     while start < len(raw) and raw[start] & 0xC0 == 0x80:
@@ -218,10 +234,10 @@ def source_id(session, native_id, speaker):
     return hashlib.sha256((session + separator + native_id).encode()).hexdigest()[:16]
 
 
-def save_message(db, ref, session, timestamp, text, speaker, replay_of=None):
+def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, owner_source=None):
     write = db.execute(
-        """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment,replay_of)
-           VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+        """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment,replay_of,owner_source)
+           VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
         (
             ref,
             session,
@@ -230,6 +246,7 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None):
             speaker,
             replay_of is None and commitment_offset(text) is not None,
             replay_of,
+            owner_source,
         ),
     )
     if write.rowcount:
@@ -237,6 +254,76 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None):
         return True
     persisted = db.execute("SELECT session_id,speaker,text FROM memories WHERE id=?", (ref,)).fetchone()
     return persisted is not None and tuple(persisted) == (session, speaker, text)
+
+
+MARKED = re.compile("\x01([^\x02]+)\x02")
+
+
+def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_question):
+    if not terms:
+        return []
+    expression = " OR ".join('"' + term + '"' for term in terms)
+    candidates = []
+    surfaces = dict.fromkeys(terms)
+    for linked in (False, True) if speaker != "human" and replies else (False,):
+        # There must be a source-proven reply to this very owner message. Adjoining rows,
+        # repeated timestamps and text similarity are never used to infer a relationship.
+        relation = (
+            "e.owner_source=a.id AND e.session_id=a.session_id AND a.speaker='human'"
+            if linked
+            else "e.rowid=a.rowid"
+        )
+        query = f"""SELECT e.id,e.text,e.speaker,e.captured_at,a.text,
+                        snippet(memory_search,0,char(1),char(2),char(3),32),rank
+                    FROM memory_search JOIN memories a ON a.rowid=memory_search.rowid
+                    JOIN memories e ON {relation}
+                    WHERE memory_search MATCH ? AND a.session_id<>? AND a.replay_of IS NULL
+                    AND e.replay_of IS NULL AND (e.speaker='human' OR ?) AND (? IS NULL OR e.speaker=?)
+                    AND (NOT ? OR e.commitment=1) AND (NOT ? OR length(CAST(e.text AS BLOB))<=1152)
+                    ORDER BY rank,e.captured_at DESC,e.id LIMIT 48"""
+        for ref, original, role, captured, anchor, snippet, bm25 in db.execute(
+            query, (expression, session, int(replies), speaker, speaker, int(promise_only), int(linked))
+        ):
+            if linked and speaker is None and not anchor.rstrip().endswith("?"):
+                continue
+            if any(BRAIN_CREDENTIAL.search(t) or ACTIVE_DISPLAY.search(t) for t in (anchor, original)):
+                continue
+            fragment = snippet.strip("\x03")
+            plain = fragment.replace("\x01", "").replace("\x02", "")
+            start = anchor.find(plain)
+            marks = MARKED.findall(fragment)
+            if start >= 0 and marks:
+                surfaces.update(dict.fromkeys(marks))
+                first = fragment.index("\x01")
+                candidates.append(
+                    (ref, original, role, captured, linked, start + first, marks, bm25, fragment)
+                )
+    if not candidates:
+        return []
+
+    # Use the same SQLite tokenizer for query and highlighted words. A stem and its inflections
+    # count as one clue even when a document repeats them with different endings.
+    surfaces = list(surfaces)
+    db.execute("CREATE VIRTUAL TABLE temp.recall_words USING fts5(word, tokenize='porter unicode61')")
+    db.execute("CREATE VIRTUAL TABLE temp.recall_vocab USING fts5vocab(recall_words,'instance')")
+    db.executemany("INSERT INTO recall_words(rowid,word) VALUES (?,?)", enumerate(surfaces, 1))
+    stems = {surfaces[doc - 1]: stem for doc, stem in db.execute("SELECT doc,term FROM recall_vocab")}
+    query_stems = list(dict.fromkeys(stems[t] for t in terms if t in stems))
+    query_pairs = set(zip(query_stems, query_stems[1:]))
+    best = {}
+    for ref, original, role, captured, linked, offset, marks, bm25, fragment in candidates:
+        matched = [stems[t] for t in marks if t in stems]
+        coverage = len(set(matched).intersection(query_stems))
+        needed = max(min(2, len(query_stems)), (len(query_stems) + 1) // 2)
+        if not coverage or (linked and (coverage < needed or (speaker is None and coverage < 2))):
+            continue
+        pairs = len(set(zip(matched, matched[1:])).intersection(query_pairs))
+        width = fragment.rindex("\x02") - fragment.index("\x01")
+        supports = original.rstrip().endswith("?") == wants_question
+        rank = (coverage, supports, pairs, -int(linked), -bm25, -width, captured, ref)
+        if ref not in best or best[ref][0] < rank:
+            best[ref] = (rank, (ref, original, role, 0 if linked else offset))
+    return [row for _, row in sorted(best.values(), reverse=True)[:3]]
 
 
 def remember(session, native_id, timestamp, text):
@@ -248,7 +335,7 @@ def remember_turn(session, native_id, timestamp, text):
     if BRAIN_CREDENTIAL.search(text):
         return "", None
     key = source_id(session, native_id, "human")
-    terms = sorted(words(text), key=lambda term: (-len(term), term))[:24]
+    terms = words(text)
     promises = bool(PROMISE_QUESTION.search(text))
     cuts = []
     with database() as db:
@@ -270,41 +357,33 @@ def remember_turn(session, native_id, timestamp, text):
             speaker = None
         # Keep explicit questions within the named speaker's approved material.
         allowed = replies or speaker != "assistant"
-        rows = []
-        if allowed and promises and speaker:
-            topics = set(terms) - PROMISE_WORDS
-            if topics:
-                expression = " OR ".join('"' + term + '"' for term in sorted(topics))
-                rows = db.execute(
-                    """SELECT m.id,m.text,m.speaker,1 FROM memory_search
-                       JOIN memories m ON m.rowid=memory_search.rowid
-                       WHERE memory_search MATCH ? AND m.session_id<>? AND m.speaker=? AND m.commitment=1
-                       ORDER BY rank,m.captured_at DESC,m.id LIMIT 3""",
-                    (expression, session, speaker),
-                )
-            else:
-                rows = db.execute(
-                    """SELECT id,text,speaker,1 FROM memories
-                       WHERE session_id<>? AND speaker=? AND commitment=1
-                       ORDER BY captured_at DESC,id LIMIT 3""",
+        if promises and speaker:
+            terms = [t for t in terms if t not in PROMISE_WORDS]
+        if not allowed:
+            rows = []
+        elif promises and speaker and not terms:
+            rows = [
+                (ref, original, role, commitment_offset(original))
+                for ref, original, role in db.execute(
+                    """SELECT id,text,speaker FROM memories WHERE session_id<>? AND speaker=? AND commitment=1
+                   AND replay_of IS NULL ORDER BY captured_at DESC,id LIMIT 3""",
                     (session, speaker),
                 )
-        elif allowed and terms:
-            expression = " OR ".join('"' + term + '"' for term in terms)
-            rows = db.execute(
-                """SELECT m.id,m.text,m.speaker,0 FROM memory_search
-                   JOIN memories m ON m.rowid=memory_search.rowid
-                   WHERE memory_search MATCH ? AND m.session_id<>? AND (m.speaker='human' OR ?)
-                     AND m.replay_of IS NULL AND (? IS NULL OR m.speaker=?)
-                   ORDER BY rank,m.captured_at DESC,m.id LIMIT 3""",
-                (expression, session, int(replies), speaker, speaker),
+            ]
+        else:
+            rows = relevant_sources(
+                db,
+                session,
+                terms,
+                speaker,
+                replies,
+                promises and bool(speaker),
+                bool(re.search(r"\b(?:did I|did you) ask\b", text, re.I)),
             )
-        for ref, original, speaker, is_promise_hit in rows:
+        for ref, original, speaker, offset in rows:
             if BRAIN_CREDENTIAL.search(original) or ACTIVE_DISPLAY.search(original):
                 continue
-            excerpt, start, end = passage(
-                original, terms, commitment_offset(original) if is_promise_hit else None
-            )
+            excerpt, start, end = passage(original, offset)
             name = "Hermes (assistant)" if speaker == "assistant" else "User"
             cuts.append(
                 f"- {name}: {json.dumps(excerpt, ensure_ascii=False)} ⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"
@@ -368,7 +447,7 @@ def replay_promise(ref, generation):
         return f"{name} · Most recent promise\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩"
     if len(original.encode()) <= 4096:
         return f"{name} · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩"
-    excerpt, start, end = passage(original, (), commitment_offset(original))
+    excerpt, start, end = passage(original, commitment_offset(original))
     return f"{name} · Most recent promise (excerpt)\n\n{excerpt}\n\n⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"
 
 
@@ -385,14 +464,25 @@ def remember_reply(session, native_id, user_timestamp, generation, text, replay_
             (source_id(session, native_id, "human"), session),
         ).fetchone()
         if owner is not None and owner[0] == user_timestamp:
-            save_message(db, ref, session, time.time(), text, "assistant", replay_of=replay_of)
+            save_message(
+                db,
+                ref,
+                session,
+                time.time(),
+                text,
+                "assistant",
+                replay_of=replay_of,
+                owner_source=source_id(session, native_id, "human"),
+            )
 
 
 def original(ref):
     if not REF.fullmatch(ref):
         return None
     with database() as db:
-        row = db.execute("SELECT text,captured_at,speaker FROM memories WHERE id=?", (ref,)).fetchone()
+        row = db.execute(
+            "SELECT text,captured_at,speaker,owner_source FROM memories WHERE id=?", (ref,)
+        ).fetchone()
     if not row:
         return None
     return {
@@ -401,6 +491,7 @@ def original(ref):
         "text": row[0],
         "captured_at": row[1],
         "span": [0, len(row[0].encode())],
+        **({"in_reply_to": row[3]} if row[3] else {}),
     }
 
 
