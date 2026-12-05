@@ -7,7 +7,9 @@ Brain Local Memory saves messages in the active Hermes profile and gives the con
 Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagged release using the Hermes plugin manager.
 
 ```sh
-hermes plugins install https://github.com/dakshbhatia/hermes-brain-local-memory.git --ref v0.2.0 --enable
+repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.2.0 | cut -f1)
+test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
 ## Consent and capture
