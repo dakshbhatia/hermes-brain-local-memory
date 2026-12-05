@@ -208,7 +208,6 @@ class PersonalConversation(unittest.TestCase):
             "The guide said: Yes. I will water the moss.",
             "The note started “Dear friend,\nI will water the moss.\nYours.”",
             "I will water the moss?",
-
         ]
         for n, final in enumerate(prose):
             self.save("Show an example.", final, native=str(n))
@@ -401,6 +400,61 @@ class PersonalConversation(unittest.TestCase):
         self.assertGreater(a, 0)
         self.assertLessEqual(b - a, 1152)
 
+    def test_broad_fact_question_offers_a_verified_field_and_its_actual_parent(self):
+        store.change("approve_conversation", 0)
+        parent = "Can you write a field guide for the moonstone regatta?"
+        text = (
+            "## Materials\n"
+            + "Fold the swatches before placing the spare ribbon on the tray. " * 30
+            + "\n## Muster location\nUnder the rosewood arch, by the tiled lion.\n"
+            "## Notes\n" + "Fit the clips loosely. " * 75
+        )
+        self.save(parent, text)
+        self.save(
+            "Who is organizing the chalk parade?", "## Muster location\nThe blue gate.", native="decoy"
+        )
+        query = "Where should we gather for the moonstone regatta?"
+        offered = self.ask(query)
+        ref = store.source_id("first", "submission", "assistant")
+        qid = store.source_id("first", "submission", "human")
+        expected = "## Muster location\nUnder the rosewood arch, by the tiled lion."
+        start = text.encode().index(expected.encode())
+        self.assertIn("Same saved turn", offered)
+        self.assertIn("User: " + json.dumps(parent) + " ⟨B-" + qid + "⟩", offered)
+        self.assertIn(
+            "Hermes (assistant): "
+            + json.dumps(expected)
+            + " ⟨B-"
+            + ref
+            + f"⟩ [UTF-8 bytes {start}:{start + len(expected.encode())}]",
+            offered,
+        )
+        self.assertEqual(
+            store.original(ref)["text"].encode()[start : start + len(expected.encode())], expected.encode()
+        )
+        self.assertNotIn("Fit the clips", offered)
+        self.assertNotIn("The blue gate", offered)
+        self.assertNotIn("promise", offered)
+        self.assertLessEqual(sum(line.startswith("- ") for line in offered.splitlines()), 3)
+        self.assertNotIn("rosewood", self.ask("What did I say about the moonstone regatta?", "owner"))
+        store.change("disable", 1)
+        self.assertEqual(self.ask(query, "off"), "")
+        store.change("erase", 2)
+        self.assertIsNone(store.original(ref))
+
+    def test_field_boundaries_are_unambiguous_and_direct_reply_uses_full_bounded_original(self):
+        self.assertIsNone(store.field_section("## Location\nEast.\n## Location\nWest.", "Where is it?", []))
+        self.assertIsNone(
+            store.field_section("No structured fields.\nOnly some prose.", "Where is it?", [])
+        )
+        store.change("approve_conversation", 0)
+        text = "## Hours\n" + "Notify the accompanist before rehearsal. " * 30
+        self.save("What about the porcelain quartet?", text)
+        terms = store.past_reply_topic("What was your earlier answer about the porcelain quartet?")
+        ref = store.past_reply_source(terms, "fresh", 1)
+        self.assertIsNotNone(ref)
+        self.assertIn(text, store.replay_past_reply(ref, terms, "fresh", 1))
+
     def test_fts_migrates_legacy_citations_without_inventing_parents_and_erase_removes_terms(self):
         with closing(store.private_db()) as db, db:
             db.executescript("""CREATE TABLE consent(id INTEGER PRIMARY KEY,enabled INTEGER,generation INTEGER,since REAL,assistant_since REAL);
@@ -530,7 +584,7 @@ class PersonalConversation(unittest.TestCase):
         self.assertIsNone(store.past_reply_source(terms, "fresh", 1))
         store.change("erase", 1)
         store.change("approve_conversation", 2)
-        self.save(question, "lamp" * 110)
+        self.save(question, "lamp" * 1100)
         self.assertIsNone(store.past_reply_source(terms, "fresh", 3))
         self.save("Which floor houses the iris collection?", "First floor.", sid="iris")
         iris_terms = ("iris", "collection")
