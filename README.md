@@ -8,7 +8,7 @@ Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagge
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.2.0 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.3.0 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
