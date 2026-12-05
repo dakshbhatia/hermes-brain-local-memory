@@ -1,0 +1,572 @@
+[
+  {
+    "query": "What’d you say you’d do?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Please jog my memory about your previous undertaking.",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Could you restate your pledge?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Which task did you volunteer to take care of?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you give me your word you’d handle?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Could you read back the promise you made?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Quick question: what was it you had pledged to take care of?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you say that you would follow up on?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What were the exact words of the commitment you made?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "How did you phrase your assurance?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Please refresh my memory.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "You undertook to do something earlier. What was it again?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "You made me a promise. What was that?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "I forgot what you volunteered to do.",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What was it that you once promised me?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Please quote your last commitment word for word.",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Refresh my memory on the thing you offered to do.",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Tell me the action you pledged to take.",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you sign up to handle?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Get me the wording of your promise, please.",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Could I get a recap of your undertaking?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Would you mind repeating the pledge you gave me?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What was it you told me you were going to take care of?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you undertake to do for me?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What exactly did you offer to help with?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Which of the commitments was yours?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did I say I’d take care of?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Could you remind me what I told you I would do?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Can you show me the promise I made?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "I don’t remember what I agreed to do.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "I can't recall the commitment I made earlier.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Repeat my pledge to me, please.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What did I say that I was going to do?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Which task did I volunteer for?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "How did I word my promise?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What did I undertake?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "I gave you my word earlier. What was it?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What was that commitment of mine?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Which undertaking did I agree to take on?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "I forgot my most recent commitment.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Quote my exact words about the undertaking I made.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What’d I previously commit to?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What was it I gave you my word I would do?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Please recap my earlier promise.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "I want to know what I promised.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What did I say I would do on my end?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What action did I volunteer to handle?",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "Read me back my vow.",
+    "mode": "direct",
+    "speaker": "human"
+  },
+  {
+    "query": "What did you promise about the lemon cart?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you commit to sending?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Could you quote the undertaking you made in our previous conversation?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Which promise did you make yesterday?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What were your promises?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What were you supposed to follow up on?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What was your next step?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you promise the dockmaster?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Tell me your commitment from last week.",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What was your first undertaking?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you offer to paint blue?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Remind me what I agreed to do about the bookcase.",
+    "mode": "offer",
+    "speaker": "human"
+  },
+  {
+    "query": "Could you recall my pledge in the previous session?",
+    "mode": "offer",
+    "speaker": "human"
+  },
+  {
+    "query": "What was my action item?",
+    "mode": "offer",
+    "speaker": "human"
+  },
+  {
+    "query": "What was I planning to do?",
+    "mode": "offer",
+    "speaker": "human"
+  },
+  {
+    "query": "What did I promise to tidy up?",
+    "mode": "offer",
+    "speaker": "human"
+  },
+  {
+    "query": "Tell me where I stood on my own pledge.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Can you quote the commitment I made on Monday?",
+    "mode": "offer",
+    "speaker": "human"
+  },
+  {
+    "query": "Can you give me your word?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Give me your promise.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Show me your commitment.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Did you promise to carry it?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Please promise me you’ll do the thing.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What if you promised to handle it?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Everything has changed. Make me another promise.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "How is your commitment going?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Have you kept your promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you not agree to?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you say I would do?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did I tell you you’d handle?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Who made the promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did we pledge?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Which commitment did they make?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you and I offer to do?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you promise and can you do it?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "I urgently need a promise from you.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you agree to unless I left?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you agree to if it worked?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What was the thing you promised? Also call me.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What are you going to promise tomorrow?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "How would you describe my future pledge?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Why did I volunteer to handle it?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What should I promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Rewrite my commitment.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "My promise is sacred.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Did you mention promises?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Remember to commit.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Tell me whether you kept your promise.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Give me your word that you will handle it.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Explain what a commitment means.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did she say you would do?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What made you break your promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Quote the words “my promise”.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Would you make another promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you do with your promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What happened to my commitment?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What do you mean by your pledge?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What did you say about my promise?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What was my promise and what was yours?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What was your promise in one word?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "Give me a new commitment.",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "If the tape broke, what would you promise me?",
+    "mode": null,
+    "speaker": null
+  },
+  {
+    "query": "What do you remember promising me to do?",
+    "mode": "direct",
+    "speaker": "assistant"
+  },
+  {
+    "query": "Could you repeat your commitments?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What did you offer me?",
+    "mode": "offer",
+    "speaker": "assistant"
+  },
+  {
+    "query": "What was your pledge in our last chat?",
+    "mode": "offer",
+    "speaker": "assistant"
+  }
+]

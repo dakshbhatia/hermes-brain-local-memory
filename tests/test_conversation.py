@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -459,6 +460,41 @@ class PersonalConversation(unittest.TestCase):
         for question in examples:
             with self.subTest(question=question):
                 self.assertIsNone(store.promise_source(question, "fresh", 1))
+
+    def test_portable_promise_intent_board(self):
+        cases = json.loads((ROOT / "tests/promise-intent-cases.json").read_text(encoding="utf-8"))
+        for case in cases:
+            with self.subTest(query=case["query"]):
+                intent = store.classify_promise(case["query"]) or {}
+                self.assertEqual(
+                    (intent.get("mode"), intent.get("speaker")), (case["mode"], case["speaker"])
+                )
+
+    def test_qualified_lookup_offers_only_verified_prior_candidates_to_ordinary_reader(self):
+        store.change("approve_conversation", 0)
+        self.save("I’ll seal the amber crate.", "I’ll number the amber crate.", native="one")
+        self.save("I’ll fold the paper bird.", "I’ll repair the paper bird.", native="two")
+        old = store.source_id("first", "one", "assistant")
+        another_role = store.source_id("first", "one", "human")
+        latest = store.source_id("first", "two", "assistant")
+        q = "Please repeat your prior commitment about the amber crate."
+        self.assertIsNone(store.promise_source(q, "fresh", 1))
+        offered = self.ask(q)
+        self.assertIn("possible sources", offered)
+        self.assertIn("saved ", offered)
+        self.assertIn(old, offered)
+        self.assertNotIn(another_role, offered)
+        self.assertNotIn(latest, offered)
+        self.assertEqual(self.ask("Could you quote your pledge about zeppelins?", "missing"), "")
+        specific_time = "Please repeat your commitment in the previous session."
+        self.assertIsNone(store.promise_source(specific_time, "fresh", 1))
+        self.assertIn(old, self.ask(specific_time, "scope"))
+        store.change("disable", 1)
+        self.assertEqual(self.ask(q, "disabled"), "")
+        store.change("approve", 2)
+        self.assertEqual(self.ask(q, "human-only"), "")
+        store.change("erase", 3)
+        self.assertIsNone(store.original(old))
 
     def test_only_final_visible_text_for_matching_submission(self):
         head = {"role": "user", "platform_message_id": "mine"}
