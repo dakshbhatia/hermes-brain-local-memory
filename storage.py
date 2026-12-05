@@ -2,19 +2,41 @@
 from contextlib import closing, contextmanager
 import hashlib
 import json
+import os
+import stat
 import re
 import time
 
-from plugins.plugin_storage import plugin_db
+from plugins.plugin_storage import plugin_data_dir, plugin_db
 
 NAME = "brain-local-memory"
 STOP = frozenset("a an and are as at be by can did do does for from had has have how i in is it may me my of on or our should that the their there these they this to use was we what when where which with would you your".split())
 REF = re.compile(r"[a-f0-9]{16}")
 
 
+def private_db():
+    directory = plugin_data_dir(NAME)
+    folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(folder).st_uid != os.getuid():
+            raise PermissionError("Unexpected local memory directory owner")
+        os.fchmod(folder, 0o700)
+        fd = os.open("data.db", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=folder)
+        try:
+            entry = os.fstat(fd)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_nlink != 1:
+                raise PermissionError("Unexpected local memory database")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(folder)
+    return plugin_db(NAME)
+
+
 @contextmanager
 def database():
-    with closing(plugin_db(NAME)) as db:
+    with closing(private_db()) as db:
         db.execute("PRAGMA secure_delete = ON")
         db.execute("BEGIN IMMEDIATE")
         with db:
@@ -51,7 +73,7 @@ def change(action, generation):
                    (action == "approve", time.time()))
         result = summary(db)
     if action == "erase":
-        with closing(plugin_db(NAME)) as db:
+        with closing(private_db()) as db:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return result
 
