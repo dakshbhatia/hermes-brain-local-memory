@@ -60,6 +60,8 @@ def database():
                 for ref, body in db.execute("SELECT id,text FROM memories"):
                     if commitment_offset(body) is not None:
                         db.execute("UPDATE memories SET commitment=1 WHERE id=?", (ref,))
+            if "replay_of" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
+                db.execute("ALTER TABLE memories ADD COLUMN replay_of TEXT")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS memories_commitments ON memories(speaker, commitment, captured_at DESC)"
             )
@@ -209,11 +211,19 @@ def source_id(session, native_id, speaker):
     return hashlib.sha256((session + separator + native_id).encode()).hexdigest()[:16]
 
 
-def save_message(db, ref, session, timestamp, text, speaker):
+def save_message(db, ref, session, timestamp, text, speaker, replay_of=None):
     write = db.execute(
-        """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment)
-           VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
-        (ref, session, timestamp, text, speaker, commitment_offset(text) is not None),
+        """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment,replay_of)
+           VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+        (
+            ref,
+            session,
+            timestamp,
+            text,
+            speaker,
+            replay_of is None and commitment_offset(text) is not None,
+            replay_of,
+        ),
     )
     if write.rowcount:
         db.execute("INSERT INTO memory_search(rowid,text) VALUES(?,?)", (write.lastrowid, text))
@@ -278,7 +288,7 @@ def remember_turn(session, native_id, timestamp, text):
                 """SELECT m.id,m.text,m.speaker,0 FROM memory_search
                    JOIN memories m ON m.rowid=memory_search.rowid
                    WHERE memory_search MATCH ? AND m.session_id<>? AND (m.speaker='human' OR ?)
-                     AND (? IS NULL OR m.speaker=?)
+                     AND m.replay_of IS NULL AND (? IS NULL OR m.speaker=?)
                    ORDER BY rank,m.captured_at DESC,m.id LIMIT 3""",
                 (expression, session, int(replies), speaker, speaker),
             )
@@ -305,7 +315,55 @@ def remember_turn(session, native_id, timestamp, text):
     return context, (generation if replies else None)
 
 
-def remember_reply(session, native_id, user_timestamp, generation, text):
+# Only standalone requests for the speaker's prior promise qualify for verbatim replay.
+# Questions with a topic, multiple instructions or any additional text keep normal model handling.
+DIRECT_PROMISE = re.compile(
+    r"(?:what did (?P<ask>you|I) (?:say (?:you|I)(?:[’']d| would) do|promise(?: to do)?|agree to do|commit to do)"
+    r"|what (?:was|is) (?P<possessive>your|my) (?:last |most recent )?(?:promise|commitment))\s*\??",
+    re.I,
+)
+
+
+def promise_source(question, session, generation):
+    inquiry = DIRECT_PROMISE.fullmatch(question.strip())
+    if not inquiry:
+        return None
+    subject = (inquiry["ask"] or inquiry["possessive"]).lower()
+    # Mixed speakers in reported speech have a different meaning from asking about your own promise.
+    if re.search(r"\byou say I|\bI say you", question, re.I):
+        return None
+    speaker = "assistant" if subject in {"you", "your"} else "human"
+    with database() as db:
+        found = db.execute(
+            """SELECT m.id FROM memories m, consent c WHERE c.enabled=1 AND c.generation=?
+               AND (m.speaker='human' OR c.assistant_since IS NOT NULL) AND m.session_id<>?
+               AND m.speaker=? AND m.commitment=1 AND m.replay_of IS NULL
+               ORDER BY m.captured_at DESC,m.id LIMIT 1""",
+            (generation, session, speaker),
+        ).fetchone()
+    return found[0] if found else None
+
+
+def replay_promise(ref, generation):
+    # Reopen under the same consent just before publishing the final, including after an erase or disable.
+    with database() as db:
+        row = db.execute(
+            """SELECT m.text,m.speaker FROM memories m, consent c WHERE m.id=? AND c.enabled=1
+               AND c.generation=? AND (m.speaker='human' OR c.assistant_since IS NOT NULL)
+               AND m.commitment=1 AND m.replay_of IS NULL""",
+            (ref, generation),
+        ).fetchone()
+    if row is None or BRAIN_CREDENTIAL.search(row[0]):
+        return None
+    original, speaker = row
+    name = "Hermes (assistant)" if speaker == "assistant" else "You"
+    if len(original.encode()) <= 4096:
+        return f"{name} · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩"
+    excerpt, start, end = passage(original, (), commitment_offset(original))
+    return f"{name} · Most recent promise (excerpt)\n\n{excerpt}\n\n⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"
+
+
+def remember_reply(session, native_id, user_timestamp, generation, text, replay_of=None):
     if BRAIN_CREDENTIAL.search(text):
         return
     ref = source_id(session, native_id, "assistant")
@@ -318,7 +376,7 @@ def remember_reply(session, native_id, user_timestamp, generation, text):
             (source_id(session, native_id, "human"), session),
         ).fetchone()
         if owner is not None and owner[0] == user_timestamp:
-            save_message(db, ref, session, time.time(), text, "assistant")
+            save_message(db, ref, session, time.time(), text, "assistant", replay_of=replay_of)
 
 
 def original(ref):

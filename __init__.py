@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+from dataclasses import dataclass
 from threading import Lock
 from uuid import UUID
 
@@ -136,6 +137,16 @@ def final_text(history, native_id, reply):
     return reply
 
 
+@dataclass
+class PendingTurn:
+    native_id: str
+    timestamp: float
+    generation: int
+    user_digest: bytes
+    source_id: str | None
+    replay_digest: bytes | None = None
+
+
 def register(ctx):
     pending = {}
     lock = Lock()
@@ -168,16 +179,40 @@ def register(ctx):
         context, generation = storage.remember_turn(session_id, saved_id, timestamp, user_message)
         if generation is not None and isinstance(turn_id, str) and 0 < len(turn_id) <= 512:
             key = (str(profile_scope().profile_dir), session_id, turn_id)
+            source = storage.promise_source(user_message, session_id, generation)
             with lock:
                 if len(pending) >= 256 and key not in pending:
                     del pending[next(iter(pending))]
-                pending[key] = (
+                pending[key] = PendingTurn(
                     saved_id,
                     timestamp,
                     generation,
                     hashlib.sha256(user_message.encode()).digest(),
+                    source,
+                )
+            if source is not None:
+                return (
+                    "Brain Local Memory will display the requested Original locally. "
+                    "No history search or tool call is needed for this lookup."
                 )
         return context or None
+
+    def exact_answer(session_id="", platform="", turn_id="", **_):
+        if platform != "cli" or not isinstance(session_id, str) or not isinstance(turn_id, str):
+            return None
+        key = (str(profile_scope().profile_dir), session_id, turn_id)
+        with lock:
+            turn = pending.get(key)
+        if turn is None or turn.source_id is None:
+            return None
+        answer = storage.replay_promise(turn.source_id, turn.generation)
+        if answer is None or ctx.redact_text(answer, force=True) != answer:
+            return "This saved promise is unavailable under the current memory settings."
+        with lock:
+            if pending.get(key) is not turn:
+                return None
+            turn.replay_digest = hashlib.sha256(answer.encode()).digest()
+        return answer
 
     def after_model(
         session_id="",
@@ -200,15 +235,20 @@ def register(ctx):
             claim = pending.pop(key, None)
         if claim is None:
             return
-        saved_id, timestamp, generation, digest = claim
         try:
-            if hashlib.sha256(user_message.encode()).digest() != digest:
+            if hashlib.sha256(user_message.encode()).digest() != claim.user_digest:
                 return
         except UnicodeEncodeError:
             return
-        reply = final_text(conversation_history, saved_id, assistant_response)
+        reply = final_text(conversation_history, claim.native_id, assistant_response)
         if reply is not None and ctx.redact_text(reply, force=True) == reply:
-            storage.remember_reply(session_id, saved_id, timestamp, generation, reply)
+            replay_of = (
+                claim.source_id if hashlib.sha256(reply.encode()).digest() == claim.replay_digest else None
+            )
+            storage.remember_reply(
+                session_id, claim.native_id, claim.timestamp, claim.generation, reply, replay_of
+            )
 
     ctx.register_hook("pre_llm_call", before_model)
+    ctx.register_hook("transform_llm_output", exact_answer)
     ctx.register_hook("post_llm_call", after_model)

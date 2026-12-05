@@ -222,6 +222,60 @@ class PersonalConversation(unittest.TestCase):
             store.save_message(db, "c" * 16, "old", 1, "Old heliotrope record " + token, "human")
         self.assertNotIn(token, self.ask("What about heliotrope?"))
 
+    def test_exact_final_reopens_source_under_current_scope_and_never_becomes_new_evidence(self):
+        store.change("approve_conversation", 0)
+        original = "Some context. I’ll bring the enamel key.\nExpect me at six."
+        self.save("Invent a promise.", "I’ll bring the older spoon.", sid="earliest")
+        self.save("Invent a second promise.", original, sid="latest")
+        hooks = {}
+        ctx = SimpleNamespace(register_hook=hooks.__setitem__, redact_text=lambda t, force: t)
+        plugin.register(ctx)
+        question = "what did you say you’d do?"
+        user = {"role": "user", "content": question, "platform_message_id": "next"}
+        before = dict(
+            session_id="ask",
+            platform="cli",
+            sender_id=f"uid:{os.getuid()}",
+            turn_id="turn",
+            user_message=question,
+            conversation_history=[user],
+        )
+        key = dict(session_id="ask", platform="cli", turn_id="turn")
+        ref = store.source_id("latest", "submission", "assistant")
+
+        def start():
+            with patch.object(plugin, "foreground_message", return_value=("next", time.time())):
+                context = hooks["pre_llm_call"](**before)
+            self.assertNotIn("enamel key", context)
+
+        start()
+        final = hooks["transform_llm_output"](**key, response_text="Unrelated model guess.")
+        self.assertEqual(final, f"Hermes (assistant) · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩")
+        hooks["post_llm_call"](
+            **key,
+            user_message=question,
+            assistant_response=final,
+            conversation_history=[user, {"role": "assistant", "content": final}],
+        )
+        reply = store.source_id("ask", "next", "assistant")
+        self.assertEqual(store.original(reply)["text"], final)
+        self.assertEqual(store.promise_source(question, "another", 1), ref)
+        self.assertIsNone(store.promise_source("What did you promise about the orbit?", "another", 1))
+        self.assertIsNone(store.promise_source(question + " Also send it.", "another", 1))
+        self.assertIsNone(store.promise_source("what did you say I'd do?", "another", 1))
+        self.assertIsNone(hooks["transform_llm_output"](**key, response_text="Already consumed"))
+        before["turn_id"] = "late"
+        before["session_id"] = "another"
+        key.update(turn_id="late", session_id="another")
+        start()
+        store.change("disable", 1)
+        withdrawn = hooks["transform_llm_output"](**key, response_text="Model draft")
+        self.assertNotIn(original, withdrawn)
+        self.assertNotIn(ref, withdrawn)
+        store.change("erase", 2)
+        self.assertIsNone(store.replay_promise(ref, 1))
+        self.assertIsNone(store.original(ref))
+
     def test_only_final_visible_text_for_matching_submission(self):
         head = {"role": "user", "platform_message_id": "mine"}
         last = {"role": "assistant", "content": "A public final", "reasoning_content": "private chain"}

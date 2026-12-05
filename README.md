@@ -18,7 +18,7 @@ Only a foreground personal local CLI turn from the current OS user can qualify. 
 
 ## Recall and Originals
 
-In a fresh chat, the model receives up to three matching passages, each labeled **User** or **Hermes (assistant)**. SQLite FTS5 finds shared terms. Questions about what you or Hermes said you would do also look for first-person promises from the named speaker. A statement records what its speaker said. The model decides how to answer and cite it.
+In a fresh chat, the model receives up to three matching passages, each labeled **User** or **Hermes (assistant)**. SQLite FTS5 finds shared terms. Questions about what you or Hermes said you would do also look for first-person promises from the named speaker. For a standalone question such as “what did you say you’d do?”, Brain uses Hermes’s final-response hook to display the most recent matching promise with its speaker and citation. It reopens the Original under your current consent. Messages up to 4,096 UTF-8 bytes are shown in full. Longer originals have a cited excerpt. The configured model still runs on the question. Brain keeps the Original out of that intermediate request. A draft can stream before Hermes publishes the cited final. Other questions use the usual model answer.
 
 A citation such as `⟨B-0123456789abcdef⟩` opens the complete saved message. Short messages are supplied verbatim. Longer matches use an excerpt of up to 1,152 UTF-8 bytes, with the exact byte range in the complete Original. Open **Brain Local Memory** in the dashboard and select a recent Original or paste its citation into **Open Original**.
 
