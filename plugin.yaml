@@ -2,3 +2,4 @@ name: brain-local-memory
 version: 0.1.0
 description: Locally save and cite new personal Hermes terminal messages after dashboard consent.
 author: Brain
+provides_hooks: [pre_llm_call]

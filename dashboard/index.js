@@ -6,6 +6,19 @@
   const button = (label, click, extra = {}) =>
     h("button", {type: "button", className: "border rounded px-3 py-1.5", onClick: click, ...extra}, label);
 
+  function Dialog({title, children, cancel}) {
+    const ref = React.useRef(null);
+    React.useEffect(() => {
+      const dialog = ref.current;
+      if (dialog && !dialog.open) dialog.showModal();
+      return () => { if (dialog && dialog.open) dialog.close(); };
+    }, []);
+    return h("dialog", {ref, "aria-label":title, onCancel:cancel, className:"bg-background text-foreground",
+      style:{position:"fixed", inset:0, margin:"auto", width:"min(92vw, 28rem)", maxHeight:"85vh",
+        overflowY:"auto", padding:"1.5rem", border:"1px solid currentColor", borderRadius:8, lineHeight:1.55}},
+      children);
+  }
+
   function Panel({compact = false}) {
     const [state, setState] = React.useState(null);
     const [review, setReview] = React.useState("");
@@ -45,11 +58,15 @@
       catch { setSource(null); setNotice("This Original is unavailable in this profile."); }
     }
     if (!state) return compact ? null : h("p",{role:"status"},notice || "Opening local memory…");
-    if (compact && state.enabled) return null;
+    if (compact && state.enabled) {
+      const selected = new URLSearchParams(window.location.search).get("profile");
+      const suffix = selected ? "?profile=" + encodeURIComponent(selected) : "";
+      return h("a", {href:"./brain-local" + suffix, title:"Manage Brain Local Memory"}, "Brain memory is on");
+    }
     if (review) {
-      return h("section",{role:"dialog","aria-label":review === "approve" ? "Add Brain" : "Erase local memory",
-        className:"fixed z-50 top-16 right-4 bg-background border rounded p-5 max-w-md shadow-lg"},
-        h("h2",null,review === "approve" ? "Enable local memory for this profile?" : "Erase local memory?"),
+      return h(Dialog,{title:review === "approve" ? "Add Brain" : "Erase local memory", cancel:()=>setReview("")},
+        h("h2",{style:{fontSize:"1.25rem", fontWeight:600, marginBottom:"0.65rem"}},
+          review === "approve" ? "Enable local memory for this profile?" : "Erase local memory?"),
         h("p",null,review === "approve"
           ? "Brain will save new messages you type in personal Hermes terminal chats on this device. Your configured model provider can see relevant quotes when you ask a later question. You can disable memory or erase these copies here."
           : "This removes all Brain Local Memory copies for this profile and turns capture off. Hermes manages its own chat transcripts and model history separately."),
@@ -61,7 +78,7 @@
     return h("section",{className:"space-y-4 p-4"},h("h1",null,"Brain Local Memory"),
       h("p",null,(state.enabled ? "Local memory is on. " : "Local memory is off. ") + state.count + " saved messages."),
       h("div",{className:"flex gap-2"},state.enabled ? button("Disable memory",() => act("disable"),{disabled:busy}) : add,
-        state.count > 0 && button("Erase local memory",() => setReview("erase"))),
+        (state.enabled || state.count > 0) && button("Erase local memory",() => setReview("erase"))),
       (state.count > 0) && h("section",null,h("h2",null,"Open an Original"),
         h("input",{value:typed,"aria-label":"Brain citation",placeholder:"⟨B-…⟩",onChange:e=>setTyped(e.target.value)}),
         button("Open Original",()=>open(typed)),

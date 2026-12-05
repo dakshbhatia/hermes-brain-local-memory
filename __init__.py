@@ -65,6 +65,8 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
 def register(ctx):
     def before_model(session_id="", sender_id="", platform="", parent_session_id=None,
                      user_message=None, conversation_history=None, **_):
+        if platform != "cli" or parent_session_id or not hasattr(os, "getuid") or sender_id != f"uid:{os.getuid()}":
+            return None
         if not storage.status()["enabled"]:
             return None
         admitted = foreground_message(session_id, sender_id, platform, parent_session_id,
