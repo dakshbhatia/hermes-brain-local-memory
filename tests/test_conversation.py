@@ -401,6 +401,65 @@ class PersonalConversation(unittest.TestCase):
                 0,
             )
 
+    def test_standalone_retrospective_uses_only_the_speaker_that_made_the_promise(self):
+        store.change("approve_conversation", 0)
+        self.save("I’ll reserve the red canoe.", "I’ll fold the jade sail.")
+        refs = {r: store.source_id("first", "submission", r) for r in ("human", "assistant")}
+        cases = {
+            "human": (
+                "Please remind me what I said I was going to do.",
+                "What commitment did I make?",
+                "Do you remember my previous promise?",
+                "What did I tell you I’d handle?",
+            ),
+            "assistant": (
+                "Could you remind me what you told me you would do?",
+                "What was it that you said you were going to do?",
+                "What had you committed to?",
+                "What was the latest promise you made?",
+            ),
+        }
+        for role, questions in cases.items():
+            for ix, question in enumerate(questions):
+                with self.subTest(question=question):
+                    self.assertEqual(store.promise_source(question, "fresh", 1), refs[role])
+                    self.assertIn(refs[role], self.ask(question, f"{role}-{ix}"))
+                    self.assertNotIn(
+                        refs["human" if role == "assistant" else "assistant"],
+                        self.ask(question, f"{role}-{ix}"),
+                    )
+        store.change("disable", 1)
+        self.assertIsNone(store.promise_source(cases["assistant"][0], "fresh", 1))
+        store.change("approve", 2)
+        self.assertIsNone(store.promise_source(cases["assistant"][0], "fresh", 3))
+        self.assertEqual(store.promise_source(cases["human"][0], "first", 3), None)
+
+    def test_direct_retrospective_declines_future_completion_topic_negation_and_mixed_speakers(self):
+        store.change("approve_conversation", 0)
+        self.save("I’ll reserve the red canoe.", "I’ll fold the jade sail.")
+        examples = (
+            "Can you promise to help?",
+            "Will you promise to come?",
+            "What will you say you’ll do?",
+            "Have you done what you promised?",
+            "Did you keep your promise?",
+            "What did you not promise?",
+            "Which promise did you make about the sail?",
+            "What did you commit to if it rains?",
+            "What did you say I would do?",
+            "What did I tell you you’d do?",
+            "Who promised to pack it?",
+            "What did we promise?",
+            "Remind me what you promised the pilot.",
+            "What did you say you'd do? Send a message.",
+            "What was your first promise?",
+            "What did you say you’d do yesterday?",
+            "'What did you promise?'",
+        )
+        for question in examples:
+            with self.subTest(question=question):
+                self.assertIsNone(store.promise_source(question, "fresh", 1))
+
     def test_only_final_visible_text_for_matching_submission(self):
         head = {"role": "user", "platform_message_id": "mine"}
         last = {"role": "assistant", "content": "A public final", "reasoning_content": "private chain"}

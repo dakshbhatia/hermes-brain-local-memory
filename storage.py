@@ -357,7 +357,11 @@ def remember_turn(session, native_id, timestamp, text):
             speaker = None
         # Keep explicit questions within the named speaker's approved material.
         allowed = replies or speaker != "assistant"
-        if promises and speaker:
+        retrospective = retrospective_speaker(text)
+        if retrospective:
+            speaker, promises, terms = retrospective, True, []
+            allowed = replies or speaker != "assistant"
+        elif promises and speaker:
             terms = [t for t in terms if t not in PROMISE_WORDS]
         if not allowed:
             rows = []
@@ -401,24 +405,61 @@ def remember_turn(session, native_id, timestamp, text):
     return context, (generation if replies else None)
 
 
-# Only standalone requests for the speaker's prior promise qualify for verbatim replay.
-# Questions with a topic, multiple instructions or any additional text keep normal model handling.
-DIRECT_PROMISE = re.compile(
-    r"(?:what did (?P<ask>you|I) (?:say (?:you|I)(?:[’']d| would) do|promise(?: to do)?|agree to do|commit to do)"
-    r"|what (?:was|is) (?P<possessive>your|my) (?:last |most recent )?(?:promise|commitment))\s*\??",
-    re.I,
+# These are whole, generic questions about a past utterance. Extra arguments (a topic,
+# deadline, third party, condition or second instruction) need the ordinary model path.
+RECALL_FRAME = re.compile(
+    r"^(?:(?:(?:can|could|would) you (?:please )?)?(?:remind me|tell me|recall)"
+    r"|do you (?:recall|remember)) (?:of )?"
 )
 
 
+def promise_questions(actor, possessive, recipient, past_be):
+    reported = rf"{actor}(?:'d| would| {past_be} going to) (?:do|handle|take care of)"
+    report = rf"(?:say|tell {recipient}) (?:that )?{reported}"
+    reported_past = rf"(?:said|told {recipient}) (?:that )?{reported}"
+    deed = r"(?:promise(?: to do)?|(?:agree|commit) to(?: do)?)"
+    past_deed = r"(?:promised(?: to do)?|(?:agreed|committed) to(?: do)?)"
+    noun = r"(?:promise|commitment)"
+    recent = r"(?:(?:last|latest|previous|most recent) )?"
+    main = re.compile(
+        rf"(?:what did {actor} (?:{report}|{deed})"
+        rf"|what had {actor} {past_deed}"
+        rf"|what was it (?:that )?{actor} (?:{reported_past}|{past_deed})"
+        rf"|(?:what|which) {noun} did {actor} make"
+        rf"|what (?:is|was) {possessive} {recent}{noun}"
+        rf"|what was the {recent}{noun} (?:that )?{actor} made)"
+    )
+    embedded = re.compile(
+        rf"(?:what {actor} (?:{reported_past}|{past_deed})|{possessive} {recent}{noun}"
+        rf"|the {recent}{noun} (?:that )?{actor} made)"
+    )
+    return main, embedded
+
+
+PROMISE_FORMS = {
+    "human": promise_questions("i", "my", "you", "was"),
+    "assistant": promise_questions("you", "your", "me", "were"),
+}
+
+
+def retrospective_speaker(question):
+    if len(question) > 240 or "\n" in question or "\r" in question:
+        return None
+    clause = " ".join(question.strip().casefold().replace("’", "'").split())
+    clause = re.sub(r"[?!.]$", "", clause).strip()
+    clause = re.sub(r"^please(?:,? )", "", clause)
+    clause, framed = RECALL_FRAME.subn("", clause, count=1)
+    clause = re.sub(r"(?:,? (?:again|earlier|previously|last time|please))$", "", clause)
+    for speaker, (direct, embedded) in PROMISE_FORMS.items():
+        if direct.fullmatch(clause) or (framed and embedded.fullmatch(clause)):
+            return speaker
+    return None
+
+
 def promise_source(question, session, generation):
-    inquiry = DIRECT_PROMISE.fullmatch(question.strip())
-    if not inquiry:
+    speaker = retrospective_speaker(question)
+    if speaker is None:
         return None
-    subject = (inquiry["ask"] or inquiry["possessive"]).lower()
-    # Mixed speakers in reported speech have a different meaning from asking about your own promise.
-    if re.search(r"\byou say I|\bI say you", question, re.I):
-        return None
-    speaker = "assistant" if subject in {"you", "your"} else "human"
     with database() as db:
         found = db.execute(
             """SELECT m.id FROM memories m, consent c WHERE c.enabled=1 AND c.generation=?
