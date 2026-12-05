@@ -4,10 +4,11 @@ import hashlib
 import math
 import os
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from threading import Lock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from persistence_assembly import open_persistence_reader, profile_scope
 
@@ -205,7 +206,10 @@ def register(ctx):
             turn = pending.get(key)
         if turn is None or turn.source_id is None:
             return None
-        answer = storage.replay_promise(turn.source_id, turn.generation)
+        try:
+            answer = storage.replay_promise(turn.source_id, turn.generation)
+        except (OSError, sqlite3.Error):
+            answer = None
         if answer is None or ctx.redact_text(answer, force=True) != answer:
             return "This saved promise is unavailable under the current memory settings."
         with lock:
@@ -213,6 +217,33 @@ def register(ctx):
                 return None
             turn.replay_digest = hashlib.sha256(answer.encode()).digest()
         return answer
+
+    def local_completion(next_call, *, session_id="", platform="", turn_id="", api_mode=""):
+        # The host filters middleware arguments to this signature. We never receive the provider
+        # request body, headers, keys, or other conversations. Pass through once if inapplicable.
+        if api_mode != "chat_completions":
+            return next_call()
+        answer = exact_answer(session_id=session_id, platform=platform, turn_id=turn_id)
+        if answer is None:
+            return next_call()
+        from openai.types.chat import ChatCompletion
+
+        return ChatCompletion.model_validate(
+            {
+                "id": "brain-local-" + uuid4().hex,
+                "created": int(time.time()),
+                "model": "brain-local-memory",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": answer},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+        )
 
     def after_model(
         session_id="",
@@ -250,5 +281,6 @@ def register(ctx):
             )
 
     ctx.register_hook("pre_llm_call", before_model)
+    ctx.register_middleware("llm_execution", local_completion)
     ctx.register_hook("transform_llm_output", exact_answer)
     ctx.register_hook("post_llm_call", after_model)

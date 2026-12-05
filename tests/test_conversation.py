@@ -138,6 +138,7 @@ class PersonalConversation(unittest.TestCase):
         hooks = {}
         ctx = SimpleNamespace(
             register_hook=hooks.__setitem__,
+            register_middleware=hooks.__setitem__,
             redact_text=lambda text, force: "[redacted]" if "sensitive" in text else text,
         )
         plugin.register(ctx)
@@ -228,7 +229,11 @@ class PersonalConversation(unittest.TestCase):
         self.save("Invent a promise.", "I’ll bring the older spoon.", sid="earliest")
         self.save("Invent a second promise.", original, sid="latest")
         hooks = {}
-        ctx = SimpleNamespace(register_hook=hooks.__setitem__, redact_text=lambda t, force: t)
+        ctx = SimpleNamespace(
+            register_hook=hooks.__setitem__,
+            register_middleware=hooks.__setitem__,
+            redact_text=lambda t, force: t,
+        )
         plugin.register(ctx)
         question = "what did you say you’d do?"
         user = {"role": "user", "content": question, "platform_message_id": "next"}
@@ -249,7 +254,26 @@ class PersonalConversation(unittest.TestCase):
             self.assertNotIn("enamel key", context)
 
         start()
+        calls = []
+
+        def provider():
+            calls.append(True)
+            return "ordinary response"
+
+        middle = hooks["llm_execution"]
+        self.assertEqual(middle(provider, **key, api_mode="anthropic_messages"), "ordinary response")
+        self.assertEqual(
+            middle(provider, **{**key, "turn_id": "unrelated"}, api_mode="chat_completions"),
+            "ordinary response",
+        )
+        completion = middle(provider, **key, api_mode="chat_completions")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(completion.model, "brain-local-memory")
+        self.assertEqual(completion.usage.total_tokens, 0)
+        self.assertFalse(completion.choices[0].message.tool_calls)
         final = hooks["transform_llm_output"](**key, response_text="Unrelated model guess.")
+        self.assertEqual(completion.choices[0].message.content, final)
+
         self.assertEqual(final, f"Hermes (assistant) · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩")
         hooks["post_llm_call"](
             **key,
