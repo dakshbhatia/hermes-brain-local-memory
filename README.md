@@ -14,7 +14,7 @@ hermes plugins install https://github.com/dakshbhatia/hermes-brain-local-memory.
 
 Open or restart the Hermes dashboard. Choose **Add Brain**, review the two speakers and the model disclosure, and choose **Approve**. The plugin saves new eligible text you type and the final visible text Hermes returns for those turns. An existing user-only approval stays user-only. Choose **Include Hermes replies** and **Approve** to extend it for future turns. Each Original identifies its speaker.
 
-Only a foreground personal local CLI turn from the current OS user can qualify. Brain verifies the native session, sender and plain-text submission, then matches the finalized reply to that same turn. A tool-using turn can contribute its final visible answer. Tool calls, tool results, separate reasoning, intermediate drafts, attachments, slash commands, one-shot runs, background sessions, text over 96 KiB and text changed by the Hermes secret scrubber are skipped. Earlier transcripts are never imported.
+Only a foreground personal local CLI turn from the current OS user can qualify. Brain verifies the native session, sender and plain-text submission, then matches the finalized reply to that same turn. A tool-using turn can contribute its final visible answer. Tool calls, tool results, separate reasoning, intermediate drafts, attachments, slash commands, one-shot runs, background sessions, text over 96 KiB and text changed by the Hermes secret scrubber, and messages containing a Brain agent credential are skipped. Earlier transcripts are never imported.
 
 ## Recall and Originals
 

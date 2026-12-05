@@ -58,7 +58,7 @@ def database():
                 db.execute("ALTER TABLE memories ADD COLUMN speaker TEXT NOT NULL DEFAULT 'human'")
                 db.execute("ALTER TABLE memories ADD COLUMN commitment INTEGER NOT NULL DEFAULT 0")
                 for ref, body in db.execute("SELECT id,text FROM memories"):
-                    if COMMITMENT.search(body):
+                    if commitment_offset(body) is not None:
                         db.execute("UPDATE memories SET commitment=1 WHERE id=?", (ref,))
             db.execute(
                 "CREATE INDEX IF NOT EXISTS memories_commitments ON memories(speaker, commitment, captured_at DESC)"
@@ -118,16 +118,18 @@ def words(text):
     return {w for w in re.findall(r"[^\W_]+", text.casefold()) if len(w) > 2 and w not in STOP}
 
 
-def passage(original, terms, anchor=None):
+def passage(original, terms, offset=None):
     raw = original.encode()
     if len(raw) <= 1152:
         return original, 0, len(raw)
     terms = sorted(terms, key=lambda term: (-len(term), term))
-    match = anchor or next(
+    match = next(
         (found for term in terms if (found := re.search(r"\b" + re.escape(term) + r"\b", original, re.I))),
         None,
     )
-    center = len(original[: match.start()].encode()) if match else 0
+    if offset is None:
+        offset = match.start() if match else 0
+    center = len(original[:offset].encode())
     start = max(0, min(len(raw) - 1152, center - 240))
     while start < len(raw) and raw[start] & 0xC0 == 0x80:
         start += 1
@@ -138,10 +140,49 @@ def passage(original, terms, anchor=None):
 
 
 # A retrieval hint. The original is always preserved with its recorded speaker.
+BRAIN_CREDENTIAL = re.compile(r"ba_[A-Za-z0-9_-]{43}")
 COMMITMENT = re.compile(
-    r"(?:^|[.!?]\s+|\n)[ \t]*(?:[-*]\s+)?(?:I[’']ll|I will|I(?:[’']m| am) going to|I promise to|I commit to)\b",
+    r"(?:^|[.!?]\s+)[ \t]*(?:[-*]\s+)?"
+    r"(?:(?:sure|absolutely|yes|okay|ok|of course|as requested|tomorrow)\s*[,—–-]\s*)?"
+    r"(?P<subject>I[’']ll|I will|I(?:[’']m| am) going to|I (?:promise|commit|plan) to)\s+"
+    r"(?!not\b|never\b)(?=\w)",
     re.I,
 )
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+QUOTATION = re.compile(r'`[^`]*`|“[^”]*”|"[^"]*"')
+EXAMPLE_INTRO = re.compile(r"\b(?:examples?|dialogue|sample|quoted text|quotation)\b[^.!?]*:\s*$", re.I)
+
+
+def commitment_offset(text):
+    """Return a first-person affirmative statement in ordinary prose, with its original offset."""
+    fence = None
+    offset = 0
+    example = False
+    for line in text.splitlines(keepends=True):
+        marker = FENCE.match(line)
+        if marker:
+            value = marker[1]
+            if fence is None:
+                fence = value
+            elif value.startswith(fence) and not line[marker.end() :].strip():
+                fence = None
+        elif not line.strip():
+            example = False
+        elif (
+            fence is None
+            and not line.lstrip().startswith((">", "“", '"'))
+            and not line.startswith(("    ", "\t"))
+        ):
+            if not example:
+                prose = QUOTATION.sub(lambda m: " " * len(m[0]), line)
+                match = COMMITMENT.search(prose)
+                if match:
+                    return offset + match.start("subject")
+            example = example or bool(EXAMPLE_INTRO.search(line))
+        offset += len(line)
+    return None
+
+
 PROMISE_QUESTION = re.compile(
     r"\b(?:promis(?:e|ed|es)|commitments?|(?:I|you)(?:[’']d| would|[’']ll| will) (?:do|handle|take care of)|"
     r"(?:say|said) (?:I|you)(?:[’']d| would)|(?:I|you) (?:agree|agreed|commit|committed) to)\b",
@@ -172,7 +213,7 @@ def save_message(db, ref, session, timestamp, text, speaker):
     write = db.execute(
         """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment)
            VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
-        (ref, session, timestamp, text, speaker, bool(COMMITMENT.search(text))),
+        (ref, session, timestamp, text, speaker, commitment_offset(text) is not None),
     )
     if write.rowcount:
         db.execute("INSERT INTO memory_search(rowid,text) VALUES(?,?)", (write.lastrowid, text))
@@ -187,6 +228,8 @@ def remember(session, native_id, timestamp, text):
 
 
 def remember_turn(session, native_id, timestamp, text):
+    if BRAIN_CREDENTIAL.search(text):
+        return "", None
     key = source_id(session, native_id, "human")
     terms = sorted(words(text), key=lambda term: (-len(term), term))[:24]
     promises = bool(PROMISE_QUESTION.search(text))
@@ -240,8 +283,10 @@ def remember_turn(session, native_id, timestamp, text):
                 (expression, session, int(replies), speaker, speaker),
             )
         for ref, original, speaker, is_promise_hit in rows:
+            if BRAIN_CREDENTIAL.search(original):
+                continue
             excerpt, start, end = passage(
-                original, terms, COMMITMENT.search(original) if is_promise_hit else None
+                original, terms, commitment_offset(original) if is_promise_hit else None
             )
             name = "Hermes (assistant)" if speaker == "assistant" else "User"
             cuts.append(
@@ -261,6 +306,8 @@ def remember_turn(session, native_id, timestamp, text):
 
 
 def remember_reply(session, native_id, user_timestamp, generation, text):
+    if BRAIN_CREDENTIAL.search(text):
+        return
     ref = source_id(session, native_id, "assistant")
     with database() as db:
         state = db.execute("SELECT enabled,generation,assistant_since FROM consent WHERE id=1").fetchone()

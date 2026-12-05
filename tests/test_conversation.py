@@ -193,6 +193,35 @@ class PersonalConversation(unittest.TestCase):
             )
             self.assertEqual(store.status()["count"], 2)
 
+    def test_promise_evidence_omits_disavowals_examples_and_quotations(self):
+        store.change("approve_conversation", 0)
+        prose = [
+            "Here is a fictional dialogue in a code fence:\n```text\nI’ll bring the antique key.\n```",
+            "I will not collect the glass map.",
+            "I will   never collect the opal bookmark.",
+            "> I will keep the owl.",
+            "He said “That is fine. I will deliver it.”",
+            "An example:\nI’ll take the purple cart.",
+        ]
+        for n, final in enumerate(prose):
+            self.save("Show an example.", final, native=str(n))
+        self.assertEqual(self.ask("what did you say you’d do?"), "")
+        self.assertEqual(len([x for x in store.recent() if x["role"] == "assistant"]), len(prose))
+        self.save("A real agreement.", "Sure, I’ll take the amber chart.", native="yes")
+        result = self.ask("what did you say you’d do?", "next")
+        self.assertIn("Sure, I’ll take the amber chart.", result)
+        self.assertNotIn("antique key", result)
+
+    def test_native_bearer_is_excluded_from_both_speakers_and_legacy_recall(self):
+        store.change("approve_conversation", 0)
+        token = "ba_" + "Z" * 43
+        self.save("Use token " + token, "An unbound reply.", native="key-in-user")
+        self.save("Tell me a number.", "Here is access " + token, native="key-in-reply")
+        self.assertEqual(store.status()["count"], 1)
+        with store.database() as db:
+            store.save_message(db, "c" * 16, "old", 1, "Old heliotrope record " + token, "human")
+        self.assertNotIn(token, self.ask("What about heliotrope?"))
+
     def test_only_final_visible_text_for_matching_submission(self):
         head = {"role": "user", "platform_message_id": "mine"}
         last = {"role": "assistant", "content": "A public final", "reasoning_content": "private chain"}
