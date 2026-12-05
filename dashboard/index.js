@@ -58,32 +58,32 @@
       catch { setSource(null); setNotice("This Original is unavailable in this profile."); }
     }
     if (!state) return compact ? null : h("p",{role:"status"},notice || "Opening local memory…");
-    if (compact && state.enabled) {
+    if (compact && state.enabled && state.include_replies) {
       const selected = new URLSearchParams(window.location.search).get("profile");
       const suffix = selected ? "?profile=" + encodeURIComponent(selected) : "";
       return h("a", {href:"./brain-local" + suffix, title:"Manage Brain Local Memory"}, "Brain memory is on");
     }
     if (review) {
-      return h(Dialog,{title:review === "approve" ? "Add Brain" : "Erase local memory", cancel:()=>setReview("")},
+      return h(Dialog,{title:review === "approve_conversation" ? "Add Brain" : "Erase local memory", cancel:()=>setReview("")},
         h("h2",{style:{fontSize:"1.25rem", fontWeight:600, marginBottom:"0.65rem"}},
-          review === "approve" ? "Enable local memory for this profile?" : "Erase local memory?"),
-        h("p",null,review === "approve"
-          ? "Brain will save new messages you type in personal Hermes terminal chats on this device. Your configured model provider can see relevant quotes when you ask a later question. You can disable memory or erase these copies here."
+          review === "approve_conversation" ? "Enable local memory for this profile?" : "Erase local memory?"),
+        h("p",null,review === "approve_conversation"
+          ? "Brain will save new eligible text you type and Hermes’s final visible text replies in your personal terminal chats on this device. Both speakers are labeled. Your configured model provider can see relevant quotes in later chats. You can disable memory or erase these copies here."
           : "This removes all Brain Local Memory copies for this profile and turns capture off. Hermes manages its own chat transcripts and model history separately."),
-        h("div",{className:"flex gap-2 mt-3"},button(review === "approve" ? "Approve" : "Erase",() => act(review),{disabled:busy}),
+        h("div",{className:"flex gap-2 mt-3"},button(review === "approve_conversation" ? "Approve" : "Erase",() => act(review),{disabled:busy}),
           button("Cancel",() => setReview(""))), notice && h("p",{role:"status"},notice));
     }
-    const add = button("Add Brain",() => {setNotice("");setReview("approve");});
+    const add = button(state.enabled ? "Include Hermes replies" : "Add Brain",() => {setNotice("");setReview("approve_conversation");});
     if (compact) return add;
     return h("section",{className:"space-y-4 p-4"},h("h1",null,"Brain Local Memory"),
-      h("p",null,(state.enabled ? "Local memory is on. " : "Local memory is off. ") + state.count + " saved messages."),
+      h("p",null,(state.enabled ? (state.include_replies ? "Your messages and Hermes’s final replies are saved. " : "Only your messages are saved. ") : "Local memory is off. ") + state.count + " saved messages."),
       h("div",{className:"flex gap-2"},state.enabled ? button("Disable memory",() => act("disable"),{disabled:busy}) : add,
-        (state.enabled || state.count > 0) && button("Erase local memory",() => setReview("erase"))),
+        state.enabled && !state.include_replies && add, (state.enabled || state.count > 0) && button("Erase local memory",() => setReview("erase"))),
       (state.count > 0) && h("section",null,h("h2",null,"Open an Original"),
         h("input",{value:typed,"aria-label":"Brain citation",placeholder:"⟨B-…⟩",onChange:e=>setTyped(e.target.value)}),
         button("Open Original",()=>open(typed)),
-        h("ul",null,rows.map(x=>h("li",{key:x.id},button("⟨B-"+x.id+"⟩ "+x.preview,()=>open(x.id)))))),
-      source && h("section",null,h("h2",null,"Original ⟨B-"+source.id+"⟩"),h("pre",{style:{whiteSpace:"pre-wrap"}},source.text)),
+        h("ul",null,rows.map(x=>h("li",{key:x.id},button("⟨B-"+x.id+"⟩ "+(x.role==="assistant"?"Hermes: ":"You: ")+x.preview,()=>open(x.id)))))),
+      source && h("section",null,h("h2",null,(source.role==="assistant"?"Hermes":"You")+" · Original ⟨B-"+source.id+"⟩"),h("pre",{style:{whiteSpace:"pre-wrap"}},source.text)),
       notice && h("p",{role:"status"},notice));
   }
   const registry = window.__HERMES_PLUGINS__;
