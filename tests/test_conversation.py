@@ -276,6 +276,26 @@ class PersonalConversation(unittest.TestCase):
         self.assertIsNone(store.replay_promise(ref, 1))
         self.assertIsNone(store.original(ref))
 
+    def test_direct_render_keeps_terminal_controls_and_media_directives_in_original_only(self):
+        store.change("approve_conversation", 0)
+        for n, suffix in enumerate(
+            (
+                "\x1b[31mred",
+                "\rrewrite",
+                "MEDIA:/fictional/report",
+                "![sample](https://fixture.test/sample)",
+                "[[audio_as_voice]]",
+            )
+        ):
+            original = "I’ll catalogue the coral sample.\n" + suffix
+            self.save("An ordinary prompt.", original, native=str(n))
+            ref = store.source_id("first", str(n), "assistant")
+            final = store.replay_promise(ref, 1)
+            self.assertIn(f"⟨B-{ref}⟩", final)
+            self.assertIn("Open the saved text", final)
+            self.assertNotIn(suffix, final)
+            self.assertEqual(store.original(ref)["text"], original)
+
     def test_only_final_visible_text_for_matching_submission(self):
         head = {"role": "user", "platform_message_id": "mine"}
         last = {"role": "assistant", "content": "A public final", "reasoning_content": "private chain"}

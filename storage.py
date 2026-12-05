@@ -142,6 +142,13 @@ def passage(original, terms, offset=None):
 
 
 # A retrieval hint. The original is always preserved with its recorded speaker.
+# Terminal controls, bidi controls, and attachment markup must never become active final output.
+ACTIVE_DISPLAY = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|"
+    r"(?:MEDIA|ATTACHMENT|ATTACH|FILE|IMAGE):|!\[|<\s*(?:img|video|audio|iframe)\b|"
+    r"\[\[(?:audio_as_voice|reply_to_|send_as_|attach|media|file)",
+    re.I,
+)
 BRAIN_CREDENTIAL = re.compile(r"ba_[A-Za-z0-9_-]{43}")
 COMMITMENT = re.compile(
     r"(?:^|[.!?]\s+)[ \t]*(?:[-*]\s+)?"
@@ -293,7 +300,7 @@ def remember_turn(session, native_id, timestamp, text):
                 (expression, session, int(replies), speaker, speaker),
             )
         for ref, original, speaker, is_promise_hit in rows:
-            if BRAIN_CREDENTIAL.search(original):
+            if BRAIN_CREDENTIAL.search(original) or ACTIVE_DISPLAY.search(original):
                 continue
             excerpt, start, end = passage(
                 original, terms, commitment_offset(original) if is_promise_hit else None
@@ -357,6 +364,8 @@ def replay_promise(ref, generation):
         return None
     original, speaker = row
     name = "Hermes (assistant)" if speaker == "assistant" else "You"
+    if ACTIVE_DISPLAY.search(original):
+        return f"{name} · Most recent promise\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩"
     if len(original.encode()) <= 4096:
         return f"{name} · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩"
     excerpt, start, end = passage(original, (), commitment_offset(original))
