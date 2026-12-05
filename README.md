@@ -4,13 +4,11 @@ Brain Local Memory saves messages in the active Hermes profile and gives the con
 
 ## Install
 
-This source targets stock Hermes Agent 0.23.6 or later on macOS or Linux. To install a reviewed checkout into the active profile, use its absolute Git URL and pinned commit.
+Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagged release using the Hermes plugin manager.
 
 ```sh
-hermes plugins install "file://$PWD" --ref "$(git rev-parse HEAD)" --enable
+hermes plugins install https://github.com/dakshbhatia/hermes-brain-local-memory.git --ref v0.2.0 --enable
 ```
-
-The published v0.1.0 release saves only the user's messages. The following conversation-memory behavior is part of the v0.2.0 candidate.
 
 ## Consent and capture
 
