@@ -639,6 +639,15 @@ class PersonalConversation(unittest.TestCase):
         self.assertIn("Alfred (archive):", self.ask("What shade is the paper falcon’s crate?"))
         self.assertIn("Archive owner:", self.ask("What about the cinnabar walkway?", "o"))
         self.assertNotIn("Alfred (archive)", self.ask("What did you say about the paper falcon?", "h"))
+        self.assertNotIn(
+            "Alfred (archive):", self.ask("What was your earlier answer about the paper falcon?", "topic")
+        )
+        self.assertNotIn(
+            "Alfred (archive):", self.ask("What did you recommend for the paper falcon?", "recommend")
+        )
+        self.assertIn(
+            "Alfred (archive):", self.ask("What did Alfred say about the paper falcon?", "external")
+        )
         self.assertIsNone(store.promise_source("what did you say you’d do?", "fresh", 1))
         self.assertIsNone(store.promise_source("what did I say I’d do?", "fresh", 1))
         self.assertIsNone(store.past_reply_source(("paper", "falcon"), "fresh", 1))

@@ -337,12 +337,12 @@ PROMISE_WORDS = frozenset(
     "say said tell promise promises promised commitment commitments commit committed agree agreed going handle take care remind myself yourself will about again please exactly earlier before previously".split()
 )
 HUMAN_QUESTION = re.compile(
-    r"\b(?:(?:did|do|have|had|was|would) I (?:say|said|mention|tell|promise|agree|commit|ask|offer)|"
+    r"\b(?:(?:did|do|have|had|was|would) I (?:say|said|mention|tell|promise|agree|commit|ask|offer|suggest|recommend|answer|reply|write|call|decide|give)|"
     r"my (?:promises?|commitments?)|I(?:[’']d| would|[’']ll| will) do)\b",
     re.I,
 )
 ASSISTANT_QUESTION = re.compile(
-    r"\b(?:(?:did|do|have|had|were|would) you (?:say|said|mention|tell|promise|agree|commit|ask|offer)|"
+    r"\b(?:(?:did|do|have|had|were|would) you (?:say|said|mention|tell|promise|agree|commit|ask|offer|suggest|recommend|answer|reply|write|call|decide|give)|"
     r"your (?:promises?|commitments?)|you(?:[’']d| would|[’']ll| will) do)\b",
     re.I,
 )
@@ -575,6 +575,18 @@ def remember_turn(session, native_id, timestamp, text):
             speaker = "human" if human_first else "assistant"
         else:
             speaker = None
+        if past_reply_topic(text):
+            speaker = "assistant"  # Even an unmatched exact lookup cannot borrow an external assistant.
+        if re.search(
+            r"\b(?:did|does|had) alfred (?:say|tell|mention|suggest|recommend|write|answer|reply)\b",
+            text,
+            re.I,
+        ):
+            speaker = "alfred"
+        elif re.search(
+            r"\b(?:did|does|had) the archive owner (?:say|tell|mention|write|ask)\b", text, re.I
+        ):
+            speaker = "archive_owner"
         # Keep explicit questions within the named speaker's approved material.
         allowed = replies or speaker != "assistant"
         intent = classify_promise(text)
