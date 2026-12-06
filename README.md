@@ -8,7 +8,7 @@ Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagge
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.0 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.1 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
@@ -25,6 +25,8 @@ In a fresh chat, the model receives up to three matching passages, each labeled 
 To include a specific Alfred export, open **Brain Local Memory** in the enabled profile and choose **Import an Alfred chat**. Select a JSON file containing an array of messages, each with a `role` of `user` or `assistant` and a text `content`. Review the filename, message counts and model disclosure before choosing **Import this chat**. The owner and Alfred stay separately labeled. These archive messages can supply relevant quotations in ordinary questions. The file has no native Hermes turn linkage or original send times. Reimporting an identical file reuses its Originals. After disabling and reenabling memory, select the file again to use it in recall. Erase removes these copies. Files may contain up to 2,000 messages and 2 MiB, with each message at most 96 KiB. Protected text or active attachment markup rejects the file before any messages are added.
 
 A citation such as `⟨B-0123456789abcdef⟩` opens the complete saved message. Short messages are supplied verbatim. Longer matches use an excerpt of up to 1,152 UTF-8 bytes, with the exact byte range in the complete Original. Open **Brain Local Memory** in the dashboard and select a recent Original or paste its citation into **Open Original**.
+
+For newly saved replies, Brain can verify when the entire assistant reply repeats an utterance in a passage Brain supplied to that same model request. The lookup then shows the recorded reply with “commitment owner uncertain”. Its citation opens the reply. A second citation opens the earlier passage while its permission remains active. The plugin retains the relevant source IDs and byte ranges on this device. Erase removes these links. Giving a reply that adds its own words keeps the usual promise lookup. Reported speech can still be misattributed, including a quoted pledge separated from its introduction by a blank line.
 
 ## Disable or erase
 
