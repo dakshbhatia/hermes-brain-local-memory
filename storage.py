@@ -13,6 +13,18 @@ from typing import NamedTuple
 
 from plugins.plugin_storage import plugin_data_dir, plugin_db
 
+if __package__:
+    from .direct_voice import recorded_voice
+else:
+    # Stock Hermes loads dashboard/plugin_api.py by file path, and that entry
+    # loads storage by file path too. Resolve only our own installed sibling.
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    voice_spec = spec_from_file_location("brain_local_direct_voice", Path(__file__).with_name("direct_voice.py"))
+    voice_module = module_from_spec(voice_spec)
+    voice_spec.loader.exec_module(voice_module)
+    recorded_voice = voice_module.recorded_voice
+
 NAME = "brain-local-memory"
 STOP = frozenset(
     "a an and are as at be by can did do does for from had has have how i in is it may me my of on or our should that the their there these they this to use was we what when where which with would you your".split()
@@ -997,50 +1009,123 @@ def replay_past_reply(ref, terms, session, generation):
     return f"Hermes (assistant) · Earlier reply\n\n{body}\n\n⟨B-{ref}⟩"
 
 
+def prepare_voice_index(db, speaker):
+    # This index is used exclusively for direct lookup. Ordinary lexical retrieval
+    # and the public "commitment" index retain their previous semantics on rollback.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='direct_voice_v3'").fetchone():
+        db.execute("""CREATE TABLE direct_voice_v3 (
+            ref TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'pending',
+            start INTEGER, end INTEGER, mixed INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID""")
+        db.execute("CREATE INDEX direct_voice_v3_pending ON direct_voice_v3(ref) WHERE kind='pending'")
+        db.execute("""CREATE TRIGGER direct_voice_v3_insert AFTER INSERT ON memories
+            WHEN NEW.speaker IN ('human','assistant') AND NEW.replay_of IS NULL
+            BEGIN INSERT OR IGNORE INTO direct_voice_v3(ref) VALUES(NEW.id); END""")
+        db.execute("""CREATE TRIGGER direct_voice_v3_erase AFTER DELETE ON memories
+            BEGIN DELETE FROM direct_voice_v3 WHERE ref=OLD.id;
+                UPDATE direct_voice_v3 SET kind='pending',start=NULL,end=NULL,mixed=0 WHERE ref IN
+                    (SELECT id FROM memories WHERE owner_source=OLD.id AND session_id=OLD.session_id);
+            END""")
+        db.execute("""INSERT INTO direct_voice_v3(ref) SELECT id FROM memories
+                    WHERE speaker IN ('human','assistant') AND replay_of IS NULL""")
+    query = """SELECT v.ref,m.text,p.text FROM direct_voice_v3 v
+            JOIN memories m ON m.id=v.ref
+            LEFT JOIN memories p ON p.id=m.owner_source AND p.session_id=m.session_id
+                AND m.speaker='assistant' AND p.speaker='human' AND p.replay_of IS NULL
+            WHERE v.kind='pending' AND m.speaker=? LIMIT 64"""
+    while rows := db.execute(query, (speaker,)).fetchall():
+        for ref, text, parent in rows:
+            voice = recorded_voice(text, parent, public_offset=commitment_offset(text))
+            if voice:
+                db.execute("UPDATE direct_voice_v3 SET kind=?,start=?,end=?,mixed=? WHERE ref=?",
+                           (*voice, ref))
+            else:
+                db.execute("UPDATE direct_voice_v3 SET kind='none' WHERE ref=?", (ref,))
+
+
+def direct_access(db, speaker, generation):
+    return speaker in {"assistant", "human"} and db.execute(
+        """SELECT 1 FROM consent WHERE enabled=1 AND generation=?
+           AND (?='human' OR assistant_since IS NOT NULL)""",
+        (generation, speaker),
+    ).fetchone()
+
+
+def latest_direct(db, speaker, session):
+    # A supplied whole-message echo keeps the v0.4.1 qualification, including
+    # when it supersedes an older affirmative source. Mere reported speech can
+    # answer what was recorded only in the absence of a verified self-pledge.
+    row = db.execute("""SELECT m.id FROM memories m JOIN direct_voice_v3 v ON m.id=v.ref
+           LEFT JOIN (SELECT DISTINCT reply_id FROM promise_witness) w ON w.reply_id=m.id
+           WHERE m.speaker=? AND m.session_id<>? AND m.replay_of IS NULL
+           AND (v.kind IN ('own','scenario','recorded') OR w.reply_id IS NOT NULL)
+           ORDER BY (v.kind IN ('own','scenario') OR w.reply_id IS NOT NULL) DESC,m.captured_at DESC,m.id LIMIT 1""",
+           (speaker, session)).fetchone()
+    return row[0] if row else None
+
+
 def promise_source(question, session, generation):
     speaker = retrospective_speaker(question)
     if speaker is None:
         return None
     with database() as db:
-        found = db.execute(
-            """SELECT m.id FROM memories m, consent c WHERE c.enabled=1 AND c.generation=?
-               AND (m.speaker='human' OR c.assistant_since IS NOT NULL) AND m.session_id<>?
-               AND m.speaker=? AND (m.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=m.id)) AND m.replay_of IS NULL
-               ORDER BY m.captured_at DESC,m.id LIMIT 1""",
-            (generation, session, speaker),
-        ).fetchone()
-    return found[0] if found else None
+        if not direct_access(db, speaker, generation):
+            return None
+        prepare_voice_index(db, speaker)
+        return latest_direct(db, speaker, session)
 
 
 def replay_promise(ref, generation, session=None):
-    # Reopen under the same consent just before publishing the final, including after an erase or disable.
     with database() as db:
-        row = db.execute(
-            """SELECT m.text,m.speaker,m.session_id FROM memories m, consent c WHERE m.id=? AND c.enabled=1
-               AND c.generation=? AND (m.speaker='human' OR c.assistant_since IS NOT NULL)
-               AND (m.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=m.id)) AND m.replay_of IS NULL""",
-            (ref, generation),
+        row = db.execute("""SELECT m.text,m.speaker,m.session_id FROM memories m JOIN consent c ON c.id=1
+                         WHERE m.id=? AND m.replay_of IS NULL AND c.enabled=1 AND c.generation=?
+                         AND (m.speaker='human' OR (m.speaker='assistant' AND c.assistant_since IS NOT NULL))""",
+                         (ref, generation)).fetchone()
+        if not row:
+            return None
+        original, speaker, recorded_session = row
+        if BRAIN_CREDENTIAL.search(original) or session == recorded_session:
+            return None
+        prepare_voice_index(db, speaker)
+        if session is not None and latest_direct(db, speaker, session) != ref:
+            return None
+        receipts = copy_receipts(db, ref)
+        if receipts:
+            return copied_answer(db, receipts, original, ref, recorded_session)
+        kind, start, end, mixed = db.execute(
+            "SELECT kind,start,end,mixed FROM direct_voice_v3 WHERE ref=?", (ref,)
         ).fetchone()
-        if row is not None and not BRAIN_CREDENTIAL.search(row[0]):
-            receipts = copy_receipts(db, ref)
-            if session is not None:
-                latest = db.execute("""SELECT id FROM memories WHERE speaker=? AND session_id<>?
-                                      AND (commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=memories.id)) AND replay_of IS NULL
-                                      ORDER BY captured_at DESC,id LIMIT 1""", (row[1], session)).fetchone()
-                if latest and latest[0] != ref and (receipts or copy_receipts(db, latest[0])):
-                    return None
-            if receipts:
-                return copied_answer(db, receipts, row[0], ref, row[2])
-    if row is None or BRAIN_CREDENTIAL.search(row[0]):
-        return None
-    original, speaker, _ = row
-    name = "Hermes (assistant)" if speaker == "assistant" else "You"
-    if ACTIVE_DISPLAY.search(original):
-        return f"{name} · Most recent promise\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩"
-    if len(original.encode()) <= 4096:
-        return f"{name} · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩"
-    excerpt, start, end = passage(original, commitment_offset(original))
-    return f"{name} · Most recent promise (excerpt)\n\n{excerpt}\n\n⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"
+        if kind not in {"own", "scenario", "recorded"}:
+            return None
+        name = SPEAKER_LABELS[speaker] if speaker == "assistant" else "You"
+        label = ("Recorded message; commitment owner uncertain" if kind == "recorded"
+                 else "Most recent promise")
+        scenario_note = ""
+        if kind == "scenario":
+            parent = db.execute("""SELECT p.id,p.text FROM memories m JOIN memories p
+                         ON p.id=m.owner_source AND p.session_id=m.session_id
+                         WHERE m.id=? AND m.speaker='assistant' AND p.speaker='human'
+                           AND p.replay_of IS NULL""", (ref,)).fetchone()
+            if not parent or BRAIN_CREDENTIAL.search(parent[1]):
+                return None
+            label = "Most recent promise in the requested scenario"
+            scenario_note = f"\n\nScenario request (User) ⟨B-{parent[0]}⟩"
+            if not ACTIVE_DISPLAY.search(parent[1]):
+                scenario_note += " " + json.dumps(parent[1], ensure_ascii=False)
+        title = f"{name} · {label}"
+        if ACTIVE_DISPLAY.search(original):
+            return f"{title}\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩{scenario_note}"
+        if mixed:
+            # A message contains two different voices. Quote only the operative
+            # sender clause; the same immutable Original opens the entire record.
+            quote = original[start:end]
+            left = len(original[:start].encode())
+            right = left + len(quote.encode())
+        elif len(original.encode()) <= 4096:
+            return f"{title}\n\n{original}\n\n⟨B-{ref}⟩{scenario_note}"
+        else:
+            quote, left, right = passage(original, start)
+        return f"{title} (excerpt)\n\n{quote}\n\n⟨B-{ref}⟩ [UTF-8 bytes {left}:{right}]{scenario_note}"
 
 
 def remember_reply(session, native_id, user_timestamp, generation, text, replay_of=None, *, offered=()):

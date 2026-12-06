@@ -8,7 +8,7 @@ Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagge
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.1 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.2 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
@@ -26,7 +26,7 @@ To include a specific Alfred export, open **Brain Local Memory** in the enabled 
 
 A citation such as `⟨B-0123456789abcdef⟩` opens the complete saved message. Short messages are supplied verbatim. Longer matches use an excerpt of up to 1,152 UTF-8 bytes, with the exact byte range in the complete Original. Open **Brain Local Memory** in the dashboard and select a recent Original or paste its citation into **Open Original**.
 
-For newly saved replies, Brain can verify when the entire assistant reply repeats an utterance in a passage Brain supplied to that same model request. The lookup then shows the recorded reply with “commitment owner uncertain”. Its citation opens the reply. A second citation opens the earlier passage while its permission remains active. The plugin retains the relevant source IDs and byte ranges on this device. Erase removes these links. Giving a reply that adds its own words keeps the usual promise lookup. Reported speech can still be misattributed, including a quoted pledge separated from its introduction by a blank line.
+For newly saved replies, Brain can verify when the entire assistant reply repeats an utterance in a passage Brain supplied to that same model request. The lookup then shows the recorded reply with “commitment owner uncertain”. Its citation opens the reply. A second citation opens the earlier passage while its permission remains active. The plugin retains the relevant source IDs and byte ranges on this device. Erase removes these links. Giving a reply that adds its own words keeps the usual promise lookup. For direct questions about a previous promise, Brain also checks who is speaking in a saved message. A heading, blank line or Markdown emphasis can occur inside a quotation. If the only match is reported speech, Brain shows what the sender recorded and labels the commitment owner uncertain. When a user explicitly assigns Hermes a task in an imagined setting, a supported reply is quoted in that scenario and links back to the user’s actual request. Ambiguous or unmarked speech can still be misattributed.
 
 ## Disable or erase
 
