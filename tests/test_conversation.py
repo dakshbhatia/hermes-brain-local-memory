@@ -218,6 +218,83 @@ class PersonalConversation(unittest.TestCase):
         self.assertIn("Sure, I’ll take the amber chart.", result)
         self.assertNotIn("antique key", result)
 
+    def test_only_actual_offered_range_can_qualify_a_native_final(self):
+        store.change("approve_conversation", 0)
+        copy = "I’ll varnish the linen ring."
+        body = "The violet beacon dispatch records “" + copy + "”"
+        self.save(body, "The dispatch has arrived.", native="record")
+        parent = store.source_id("first", "record", "human")
+        q = "What wording is associated with that violet beacon dispatch?"
+        when = time.time()
+        offered = []
+        context, gen = store.remember_turn("next", "report", when, q, offered=offered)
+        self.assertIn(parent, context)
+        self.assertIn(store.OfferedRange(parent, 0, len(body.encode())), offered)
+        store.remember_reply("next", "report", when, gen, copy, offered=tuple(offered))
+        ref = store.source_id("next", "report", "assistant")
+        answer = store.replay_promise(ref, gen, "future")
+        self.assertIn("commitment owner uncertain", answer)
+        self.assertIn(f"User ⟨B-{parent}⟩ [UTF-8 bytes 0:{len(body.encode())}]", answer)
+        self.assertEqual(store.original(ref)["text"], copy)
+        self.assertEqual(store.original(parent)["text"], body)
+        # A retry cannot add or remove originating evidence.
+        store.remember_reply("next", "report", when, gen, copy)
+        self.assertEqual(store.replay_promise(ref, gen, "future"), answer)
+        another = time.time()
+        other = "Is the sky red at the pole?"
+        carried = []
+        _, gen = store.remember_turn("independent", "unexposed", another, other, offered=carried)
+        self.assertFalse(carried)
+        store.remember_reply("independent", "unexposed", another, gen, copy, offered=carried)
+        fresh = store.source_id("independent", "unexposed", "assistant")
+        self.assertIn("Most recent promise", store.replay_promise(fresh, gen, "future"))
+        self.assertNotIn(parent, store.replay_promise(fresh, gen, "future"))
+        store.change("erase", gen)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM promise_witness").fetchone()[0], 0)
+
+    def test_witness_excludes_unoffered_bytes_and_withdrawn_archive_grants(self):
+        store.change("approve_conversation", 0)
+        early = "I will dye the ivory cloth."
+        second = "I will deliver the saffron fabric."
+        body = early + " Word break. " + second
+        ref = store.import_alfred_chat([{"role":"user","content":body}], 1)["original_ids"][0]
+        offered = [store.OfferedRange(ref, 0, len(early.encode()))]
+        when = time.time()
+        store.remember_turn("ordinary", "left", when, "What do you have?")
+        store.remember_reply("ordinary", "left", when, 1, second, offered=offered)
+        a = store.source_id("ordinary","left","assistant")
+        self.assertIn("Most recent promise", store.replay_promise(a,1))
+        store.remember_turn("ordinary","right",when,"What else is on file?")
+        store.remember_reply("ordinary","right",when,1,early,offered=offered)
+        b = store.source_id("ordinary","right","assistant")
+        previous = store.replay_promise(a, 1, "future")
+        self.assertIsNone(previous)
+        self.assertIn("commitment owner uncertain", store.replay_promise(b,1))
+        self.assertIn(ref, store.replay_promise(b,1))
+        store.change("disable",1)
+        self.assertIsNone(store.replay_promise(b,1))
+        store.change("approve_conversation",2)
+        after = store.replay_promise(b,3)
+        self.assertNotIn(ref, after)
+        self.assertIn("uncertain", after)
+        self.assertEqual(store.original(b)["text"], early)
+
+    def test_unwitnessed_public_attribution_and_older_immutable_rows_remain_unchanged(self):
+        store.change("approve_conversation", 0)
+        old = "I’ll finish the plum mantle."
+        bold = "**I’ll tend the bronze kettle.**"
+        report = "The courier wrote:\n\nI will pack the golden compass."
+        self.save("What are you doing?", old, native="normal")
+        self.save("Next?", bold, native="bold")
+        self.save("Another example?", report, native="reported")
+        ref = store.source_id("first", "reported", "assistant")
+        question = "what did you say you’d do?"
+        self.assertEqual(store.promise_source(question,"fresh",1),ref)
+        self.assertEqual(store.replay_promise(ref,1), f"Hermes (assistant) · Most recent promise\n\n{report}\n\n⟨B-{ref}⟩")
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM promise_witness").fetchone()[0], 0)
+
     def test_restores_older_promise_annotations_using_the_original_speaker_text(self):
         store.change("approve_conversation", 0)
         promise = "I will ring the “closing bell” tomorrow."

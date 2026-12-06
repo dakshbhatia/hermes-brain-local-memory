@@ -100,6 +100,12 @@ def database():
             db.execute(
                 "CREATE TABLE IF NOT EXISTS alfred_grants (file_sha TEXT PRIMARY KEY,generation INTEGER NOT NULL)"
             )
+            # Only a matched, actually offered passage creates a row. No second
+            # text copy, model prompt, or historical reconstruction is retained.
+            db.execute("""CREATE TABLE IF NOT EXISTS promise_witness (
+                reply_id TEXT NOT NULL, reply_start INTEGER NOT NULL, reply_end INTEGER NOT NULL, offered_id TEXT NOT NULL, offered_begin INTEGER NOT NULL, offered_end INTEGER NOT NULL,
+                PRIMARY KEY (reply_id,offered_id,offered_begin,offered_end)
+            ) WITHOUT ROWID""")
             yield db
 
 
@@ -214,6 +220,7 @@ def change(action, generation):
             raise ValueError("The profile changed. Review its current state.")
         if action == "erase":
             db.execute("INSERT INTO memory_search(memory_search) VALUES('delete-all')")
+            db.execute("DELETE FROM promise_witness")
             db.execute("DELETE FROM memories")
             db.execute("DELETE FROM commitment_index_v2")
             db.execute("DELETE FROM alfred_sources")
@@ -354,7 +361,68 @@ def source_id(session, native_id, speaker):
     return hashlib.sha256((session + separator + native_id).encode()).hexdigest()[:16]
 
 
-def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, owner_source=None):
+class OfferedRange(NamedTuple):
+    ref: str
+    start: int
+    end: int
+
+
+def offered_text(db, ref, session):
+    return db.execute("""SELECT m.text,m.speaker FROM memories m JOIN consent c ON c.id=1
+                      WHERE m.id=? AND m.session_id<>? AND c.enabled=1 AND c.assistant_since IS NOT NULL
+                        AND m.replay_of IS NULL AND (m.speaker IN ('human','assistant') OR EXISTS (
+                            SELECT 1 FROM alfred_sources a JOIN alfred_grants g USING(file_sha)
+                            WHERE a.id=m.id AND g.generation=c.generation))""", (ref, session)).fetchone()
+
+
+def keep_offered_witnesses(db, ref, session, text, offered):
+    # Match the release's operative clause. A concurrent or unrelated turn,
+    # unshown bytes elsewhere in an Original, and merely similar topics cannot
+    # establish a witness. Store only pointers, never another copy of the text.
+    if not offered or len(offered) > 3:
+        return
+    index = commitment_offset(text)
+    if index is None:
+        return
+    line = text[index:].splitlines()[0]
+    stop = re.search(r"[.!?](?=\s|$)", line)
+    clause = (line[:stop.end()] if stop else line).rstrip()
+    if not clause or len(clause.encode()) > 1152:
+        return
+    start = len(text[:index].encode())
+    end = start + len(clause.encode())
+    for item in offered:
+        if not isinstance(item, OfferedRange) or not (0 <= item.start < item.end <= item.start + 1152):
+            continue
+        entry = offered_text(db, item.ref, session)
+        if entry is None:
+            continue
+        raw = entry[0].encode()
+        if item.end <= len(raw) and clause.encode() in raw[item.start:item.end]:
+            db.execute("INSERT OR IGNORE INTO promise_witness VALUES(?,?,?,?,?,?)",
+                       (ref, start, end, item.ref, item.start, item.end))
+
+
+def copy_receipts(db, ref):
+    return db.execute("""SELECT reply_start,reply_end,offered_id,offered_begin,offered_end
+                       FROM promise_witness WHERE reply_id=? ORDER BY offered_id""", (ref,)).fetchall()
+
+
+def copied_answer(db, receipts, original, ref, recorded_session):
+    start, end = receipts[0][:2]
+    clause = original.encode()[start:end].decode()
+    heading = "Hermes (assistant) · Recorded message; commitment owner uncertain"
+    if ACTIVE_DISPLAY.search(original):
+        return f"{heading}\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩"
+    lines = [f"{heading}\n\n{clause}\n\n⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"]
+    for _, _, prior, a, b in receipts:
+        row = offered_text(db, prior, recorded_session)
+        if row and clause.encode() in row[0].encode()[a:b]:
+            lines.append(f"Matching wording was in the passage supplied to that reply: {SPEAKER_LABELS[row[1]]} ⟨B-{prior}⟩ [UTF-8 bytes {a}:{b}]")
+    return "\n\n".join(lines)
+
+
+def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, owner_source=None, offered=()):
     write = db.execute(
         """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment,replay_of,owner_source)
            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
@@ -370,6 +438,8 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, own
         ),
     )
     if write.rowcount:
+        if speaker == "assistant" and owner_source and replay_of is None:
+            keep_offered_witnesses(db, ref, session, text, offered)
         db.execute("INSERT INTO memory_search(rowid,text) VALUES(?,?)", (write.lastrowid, text))
         return True
     persisted = db.execute("SELECT session_id,speaker,text FROM memories WHERE id=?", (ref,)).fetchone()
@@ -436,7 +506,7 @@ def field_section(text, request, terms):
     return selected[0][1:]
 
 
-def labeled_quote(row, name):
+def labeled_quote(row, name, offered=None):
     if row.section_end is None:
         excerpt, start, end = passage(row.body, row.offset)
     else:
@@ -444,6 +514,8 @@ def labeled_quote(row, name):
         raw = row.body[row.offset : row.section_end].encode()[:1152]
         excerpt = raw.decode(errors="ignore").rstrip()
         end = start + len(excerpt.encode())
+    if offered is not None:
+        offered.append(OfferedRange(row.ref, start, end))
     return f"- {name}: {json.dumps(excerpt, ensure_ascii=False)} ⟨B-{row.ref}⟩ [UTF-8 bytes {start}:{end}]"
 
 
@@ -561,7 +633,7 @@ def remember(session, native_id, timestamp, text):
     return remember_turn(session, native_id, timestamp, text)[0]
 
 
-def remember_turn(session, native_id, timestamp, text):
+def remember_turn(session, native_id, timestamp, text, *, offered=None):
     if BRAIN_CREDENTIAL.search(text):
         return "", None
     key = source_id(session, native_id, "human")
@@ -637,7 +709,7 @@ def remember_turn(session, native_id, timestamp, text):
             if row.question and row.question[0] not in seen and len(seen) < 2:
                 parent, question, offset = row.question
                 cuts.append("Same saved turn (question followed by its visible final reply):")
-                cuts.append(labeled_quote(Evidence(parent, question, "human", offset), "User"))
+                cuts.append(labeled_quote(Evidence(parent, question, "human", offset), "User", offered))
                 seen.add(parent)
             name = SPEAKER_LABELS[row.speaker]
             if intent and intent["mode"] == "offer":
@@ -649,8 +721,13 @@ def remember_turn(session, native_id, timestamp, text):
                     + datetime.fromtimestamp(saved_at, timezone.utc).isoformat(timespec="seconds")
                     + ")"
                 )
-            cuts.append(labeled_quote(row, name))
+            disputed = copy_receipts(db, row.ref) if promises and row.speaker == "assistant" else ()
+            if disputed:
+                cuts.append("The model was previously supplied the same wording: this message records the sender; the commitment owner is uncertain.")
+            cuts.append(labeled_quote(row, name, offered))
             seen.add(row.ref)
+            if disputed and intent and not terms:
+                break
         if not save_message(db, key, session, timestamp, text, "human"):
             return "", None
     context = ""
@@ -896,18 +973,28 @@ def promise_source(question, session, generation):
     return found[0] if found else None
 
 
-def replay_promise(ref, generation):
+def replay_promise(ref, generation, session=None):
     # Reopen under the same consent just before publishing the final, including after an erase or disable.
     with database() as db:
         row = db.execute(
-            """SELECT m.text,m.speaker FROM memories m, consent c WHERE m.id=? AND c.enabled=1
+            """SELECT m.text,m.speaker,m.session_id FROM memories m, consent c WHERE m.id=? AND c.enabled=1
                AND c.generation=? AND (m.speaker='human' OR c.assistant_since IS NOT NULL)
                AND m.commitment=1 AND m.replay_of IS NULL""",
             (ref, generation),
         ).fetchone()
+        if row is not None and not BRAIN_CREDENTIAL.search(row[0]):
+            receipts = copy_receipts(db, ref)
+            if session is not None:
+                latest = db.execute("""SELECT id FROM memories WHERE speaker=? AND session_id<>?
+                                      AND commitment=1 AND replay_of IS NULL
+                                      ORDER BY captured_at DESC,id LIMIT 1""", (row[1], session)).fetchone()
+                if latest and latest[0] != ref and (receipts or copy_receipts(db, latest[0])):
+                    return None
+            if receipts:
+                return copied_answer(db, receipts, row[0], ref, row[2])
     if row is None or BRAIN_CREDENTIAL.search(row[0]):
         return None
-    original, speaker = row
+    original, speaker, _ = row
     name = "Hermes (assistant)" if speaker == "assistant" else "You"
     if ACTIVE_DISPLAY.search(original):
         return f"{name} · Most recent promise\n\nOpen the saved text in Brain Local Memory. ⟨B-{ref}⟩"
@@ -917,7 +1004,7 @@ def replay_promise(ref, generation):
     return f"{name} · Most recent promise (excerpt)\n\n{excerpt}\n\n⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"
 
 
-def remember_reply(session, native_id, user_timestamp, generation, text, replay_of=None):
+def remember_reply(session, native_id, user_timestamp, generation, text, replay_of=None, *, offered=()):
     if BRAIN_CREDENTIAL.search(text):
         return
     ref = source_id(session, native_id, "assistant")
@@ -939,6 +1026,7 @@ def remember_reply(session, native_id, user_timestamp, generation, text, replay_
                 "assistant",
                 replay_of=replay_of,
                 owner_source=source_id(session, native_id, "human"),
+                offered=offered,
             )
 
 

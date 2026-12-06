@@ -147,6 +147,7 @@ class PendingTurn:
     source_id: str | None
     reply_topic: tuple[str, ...] = ()
     replay_digest: bytes | None = None
+    offered: tuple = ()
 
 
 def register(ctx):
@@ -178,7 +179,8 @@ def register(ctx):
         if admitted is None or ctx.redact_text(user_message, force=True) != user_message:
             return None
         saved_id, timestamp = admitted
-        context, generation = storage.remember_turn(session_id, saved_id, timestamp, user_message)
+        offered = []
+        context, generation = storage.remember_turn(session_id, saved_id, timestamp, user_message, offered=offered)
         if generation is not None and isinstance(turn_id, str) and 0 < len(turn_id) <= 512:
             key = (str(profile_scope().profile_dir), session_id, turn_id)
             reply_topic = storage.past_reply_topic(user_message)
@@ -197,6 +199,7 @@ def register(ctx):
                     hashlib.sha256(user_message.encode()).digest(),
                     source,
                     reply_topic,
+                    offered=tuple(offered) if context and source is None else (),
                 )
             if source is not None:
                 return (
@@ -217,7 +220,7 @@ def register(ctx):
             answer = (
                 storage.replay_past_reply(turn.source_id, turn.reply_topic, session_id, turn.generation)
                 if turn.reply_topic
-                else storage.replay_promise(turn.source_id, turn.generation)
+                else storage.replay_promise(turn.source_id, turn.generation, session_id)
             )
         except (OSError, sqlite3.Error):
             answer = None
@@ -288,7 +291,7 @@ def register(ctx):
                 claim.source_id if hashlib.sha256(reply.encode()).digest() == claim.replay_digest else None
             )
             storage.remember_reply(
-                session_id, claim.native_id, claim.timestamp, claim.generation, reply, replay_of
+                session_id, claim.native_id, claim.timestamp, claim.generation, reply, replay_of, offered=claim.offered
             )
 
     ctx.register_hook("pre_llm_call", before_model)
