@@ -1,5 +1,5 @@
 name: brain-local-memory
-version: 0.3.0
+version: 0.4.0
 requires_hermes: ">=0.23.6"
 description: Locally save and cite new personal terminal messages and final Hermes replies after dashboard consent.
 author: Brain
