@@ -280,6 +280,44 @@ class PersonalConversation(unittest.TestCase):
         self.assertIn("uncertain", after)
         self.assertEqual(store.original(b)["text"], early)
 
+    def test_qualified_ownership_requires_the_whole_final_with_complete_source_edges(self):
+        store.change("approve_conversation", 0)
+        core = "I will polish the little onyx compass."
+        shelf = "The workshop log records “"+core+"”"
+        self.save(shelf, "Thank you for the log.", native="log")
+        source = store.source_id("first","log","human")
+        pointer = [store.OfferedRange(source, 0, len(shelf.encode()))]
+        for n, (reply, matched) in enumerate((
+            (core, True), ("  **"+core+"**  ", True),
+            (core+" My own next step is to label the cabinet.", False),
+            ("I agree. "+core,False), (core.replace("onyx","amber"),False),
+            (core[:-1],False), (core.split(" onyx")[0],False),
+        )):
+            when = time.time(); turn=str(n)
+            store.remember_turn("later", turn, when, "What comes next?")
+            store.remember_reply("later", turn, when, 1, reply, offered=pointer)
+            ref = store.source_id("later",turn,"assistant")
+            answer = store.replay_promise(ref,1)
+            self.assertEqual(bool(answer and "commitment owner uncertain" in answer), matched, reply)
+            self.assertEqual(store.original(ref)["text"],reply)
+        self.assertFalse(store.offered_utterance("We wonder if "+core, len("We wonder if "), len(("We wonder if "+core).encode()), core))
+        self.assertFalse(store.offered_utterance("I will polish the little onyx compass tomorrow.", 0, len(core[:-1]), core[:-1]))
+
+    def test_rollback_public_erase_removes_pointers_and_keeps_its_original_flags(self):
+        store.change("approve_conversation", 0)
+        core = "I will number the cobalt slate."
+        self.save(core, "Received.", native="origin")
+        origin = store.source_id("first","origin","human")
+        now=time.time();store.remember_turn("new","one",now,"What did the slate note say?")
+        store.remember_reply("new","one",now,1,"**"+core+"**",offered=[store.OfferedRange(origin,0,len(core))])
+        ref=store.source_id("new","one","assistant")
+        self.assertIn("uncertain",store.replay_promise(ref,1))
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT commitment FROM memories WHERE id=?", (ref,)).fetchone()[0], 0)
+            # A v0.4.0 client erases by deleting all memories. No upgraded handler executes here.
+            db.execute("DELETE FROM memories")
+            self.assertEqual(db.execute("SELECT count(*) FROM promise_witness").fetchone()[0],0)
+
     def test_unwitnessed_public_attribution_and_older_immutable_rows_remain_unchanged(self):
         store.change("approve_conversation", 0)
         old = "I’ll finish the plum mantle."

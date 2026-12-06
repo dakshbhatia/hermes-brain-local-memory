@@ -106,6 +106,11 @@ def database():
                 reply_id TEXT NOT NULL, reply_start INTEGER NOT NULL, reply_end INTEGER NOT NULL, offered_id TEXT NOT NULL, offered_begin INTEGER NOT NULL, offered_end INTEGER NOT NULL,
                 PRIMARY KEY (reply_id,offered_id,offered_begin,offered_end)
             ) WITHOUT ROWID""")
+            # The release's erase path deletes memories even after a rollback.
+            # Keep its operation sufficient to erase these new derived links.
+            db.execute("CREATE INDEX IF NOT EXISTS promise_witness_origins ON promise_witness(offered_id)")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS promise_witness_erase AFTER DELETE ON memories
+                          BEGIN DELETE FROM promise_witness WHERE reply_id=OLD.id OR offered_id=OLD.id; END""")
             yield db
 
 
@@ -375,30 +380,64 @@ def offered_text(db, ref, session):
                             WHERE a.id=m.id AND g.generation=c.generation))""", (ref, session)).fetchone()
 
 
+def whole_final_range(text):
+    """Keep every word and punctuation mark; allow paired outer presentation markup."""
+    left, right = len(text) - len(text.lstrip()), len(text.rstrip())
+    for opening, closing in (("**", "**"), ("__", "__"), ("“", "”"), ("‘", "’"), ('"', '"'), ("`", "`")):
+        if right-left > len(opening)+len(closing) and text.startswith(opening, left, right) and text.endswith(closing, left, right):
+            left += len(opening)
+            right -= len(closing)
+            while left < right and text[left].isspace():
+                left += 1
+            while right > left and text[right-1].isspace():
+                right -= 1
+    if left >= right:
+        return None
+    core = text[left:right]
+    if len(core.encode()) > 1152 or commitment_offset(core) is None:
+        return None
+    start = len(text[:left].encode())
+    return core, start, start + len(core.encode())
+
+
+def offered_utterance(original, a, b, core):
+    """Check both utterance edges against the Original; a cut excerpt is not a boundary."""
+    raw = original.encode()
+    if not (0 <= a < b <= len(raw) and b-a <= 1152):
+        return False
+    piece = raw[a:b].decode()
+    at = piece.find(core)
+    base = len(raw[:a].decode())
+    while at >= 0:
+        left = original[:base+at].rstrip(" \t")
+        following = original[base+at+len(core):]
+        right = following.lstrip(" \t")
+        opens = not left or left[-1] in "\r\n:“‘\"'`.!?"
+        closes = not right or right[0] in "\r\n”’\"'`"
+        if core[-1] in ".!?" and following[:1].isspace():
+            closes = True
+        if (opens and closes) or any(left.endswith(mark) and right.startswith(mark) for mark in ("**","__")):
+            return True
+        at = piece.find(core, at+1)
+    return False
+
+
 def keep_offered_witnesses(db, ref, session, text, offered):
-    # Match the release's operative clause. A concurrent or unrelated turn,
-    # unshown bytes elsewhere in an Original, and merely similar topics cannot
-    # establish a witness. Store only pointers, never another copy of the text.
+    # A coincidental phrase or a prior clause followed by new author prose
+    # cannot establish which speaker undertook the complete new final.
     if not offered or len(offered) > 3:
         return
-    index = commitment_offset(text)
-    if index is None:
+    whole = whole_final_range(text)
+    if whole is None:
         return
-    line = text[index:].splitlines()[0]
-    stop = re.search(r"[.!?](?=\s|$)", line)
-    clause = (line[:stop.end()] if stop else line).rstrip()
-    if not clause or len(clause.encode()) > 1152:
-        return
-    start = len(text[:index].encode())
-    end = start + len(clause.encode())
+    clause, start, end = whole
     for item in offered:
         if not isinstance(item, OfferedRange) or not (0 <= item.start < item.end <= item.start + 1152):
             continue
         entry = offered_text(db, item.ref, session)
         if entry is None:
             continue
-        raw = entry[0].encode()
-        if item.end <= len(raw) and clause.encode() in raw[item.start:item.end]:
+        if offered_utterance(entry[0], item.start, item.end, clause):
             db.execute("INSERT OR IGNORE INTO promise_witness VALUES(?,?,?,?,?,?)",
                        (ref, start, end, item.ref, item.start, item.end))
 
@@ -417,7 +456,7 @@ def copied_answer(db, receipts, original, ref, recorded_session):
     lines = [f"{heading}\n\n{clause}\n\n⟨B-{ref}⟩ [UTF-8 bytes {start}:{end}]"]
     for _, _, prior, a, b in receipts:
         row = offered_text(db, prior, recorded_session)
-        if row and clause.encode() in row[0].encode()[a:b]:
+        if row and offered_utterance(row[0], a, b, clause):
             lines.append(f"Matching wording was in the passage supplied to that reply: {SPEAKER_LABELS[row[1]]} ⟨B-{prior}⟩ [UTF-8 bytes {a}:{b}]")
     return "\n\n".join(lines)
 
@@ -539,7 +578,7 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
                     JOIN memories e ON {relation}
                     WHERE memory_search MATCH ? AND a.session_id<>? AND a.replay_of IS NULL
                     AND e.replay_of IS NULL AND (e.speaker='human' OR ?) AND (? IS NULL OR e.speaker=?)
-                    AND (NOT ? OR e.commitment=1)
+                    AND (NOT ? OR e.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=e.id))
                     AND (e.speaker IN ('human','assistant') OR EXISTS (
                         SELECT 1 FROM alfred_sources ar JOIN alfred_grants g USING(file_sha)
                         JOIN consent c ON c.id=1 AND c.enabled=1 AND c.assistant_since IS NOT NULL
@@ -684,7 +723,7 @@ def remember_turn(session, native_id, timestamp, text, *, offered=None):
             rows = [
                 Evidence(ref, original, role, commitment_offset(original))
                 for ref, original, role in db.execute(
-                    """SELECT id,text,speaker FROM memories WHERE session_id<>? AND speaker=? AND commitment=1
+                    """SELECT id,text,speaker FROM memories WHERE session_id<>? AND speaker=? AND (commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=memories.id))
                    AND replay_of IS NULL ORDER BY captured_at DESC,id LIMIT 3""",
                     (session, speaker),
                 )
@@ -966,7 +1005,7 @@ def promise_source(question, session, generation):
         found = db.execute(
             """SELECT m.id FROM memories m, consent c WHERE c.enabled=1 AND c.generation=?
                AND (m.speaker='human' OR c.assistant_since IS NOT NULL) AND m.session_id<>?
-               AND m.speaker=? AND m.commitment=1 AND m.replay_of IS NULL
+               AND m.speaker=? AND (m.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=m.id)) AND m.replay_of IS NULL
                ORDER BY m.captured_at DESC,m.id LIMIT 1""",
             (generation, session, speaker),
         ).fetchone()
@@ -979,14 +1018,14 @@ def replay_promise(ref, generation, session=None):
         row = db.execute(
             """SELECT m.text,m.speaker,m.session_id FROM memories m, consent c WHERE m.id=? AND c.enabled=1
                AND c.generation=? AND (m.speaker='human' OR c.assistant_since IS NOT NULL)
-               AND m.commitment=1 AND m.replay_of IS NULL""",
+               AND (m.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=m.id)) AND m.replay_of IS NULL""",
             (ref, generation),
         ).fetchone()
         if row is not None and not BRAIN_CREDENTIAL.search(row[0]):
             receipts = copy_receipts(db, ref)
             if session is not None:
                 latest = db.execute("""SELECT id FROM memories WHERE speaker=? AND session_id<>?
-                                      AND commitment=1 AND replay_of IS NULL
+                                      AND (commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=memories.id)) AND replay_of IS NULL
                                       ORDER BY captured_at DESC,id LIMIT 1""", (row[1], session)).fetchone()
                 if latest and latest[0] != ref and (receipts or copy_receipts(db, latest[0])):
                     return None
