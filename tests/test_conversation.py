@@ -662,6 +662,24 @@ class PersonalConversation(unittest.TestCase):
             for tbl in ("alfred_sources", "alfred_grants"):
                 self.assertEqual(db.execute("SELECT count(*) FROM " + tbl).fetchone()[0], 0)
 
+    def test_matching_original_outranks_topic_only_links_and_acknowledgments(self):
+        store.change("approve_conversation", 0)
+        body = "The lapis festival will assemble by the copper fountain."
+        ref = store.import_alfred_chat([{"role": "assistant", "content": body}], 1)["original_ids"][0]
+        self.save("What about the lapis festival?", "Concluded.", native="one")
+        self.save("Can you recall the lapis festival?", "Got it!", native="two")
+        self.save("Have we discussed the lapis festival?", "Understood.", native="three")
+        packet = self.ask("Where will the lapis festival assemble?", "fact")
+        self.assertIn(ref, packet)
+        self.assertNotIn("Concluded.", packet)
+        self.assertNotIn("Got it!", packet)
+        self.assertNotIn("Understood.", packet)
+        self.assertEqual(store.original(store.source_id("first", "one", "assistant"))["text"], "Concluded.")
+        self.save("When do we meet for the indigo cotillion?", "On Friday afternoon.", native="real")
+        truthful = self.ask("When are we meeting for the indigo cotillion?", "date")
+        self.assertIn("On Friday afternoon.", truthful)
+        self.assertNotIn(ref, truthful)
+
     def test_archive_rejects_an_entire_bad_batch_and_wrong_active_profile(self):
         store.change("approve_conversation", 0)
         prefix = {"role": "user", "content": "A valid first message."}

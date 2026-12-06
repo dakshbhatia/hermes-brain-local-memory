@@ -376,6 +376,12 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, own
     return persisted is not None and tuple(persisted) == (session, speaker, text)
 
 
+# An acknowledgment contains no answer to transfer from the matched owner question.
+# It stays in the archive and remains available for an explicit earlier-answer replay.
+ACKNOWLEDGMENT = re.compile(
+    r"(?:ok(?:ay)?|got it|understood|noted|acknowledged|concluded|thank(?:s| you)(?: for (?:sharing|letting me know))?)[.! ]*",
+    re.I,
+)
 MARKED = re.compile("\x01([^\x02]+)\x02")
 
 
@@ -471,6 +477,8 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
         for ref, original, role, captured, anchor_id, anchor, snippet, bm25 in db.execute(
             query, (expression, session, int(replies), speaker, speaker, int(promise_only))
         ):
+            if linked and ACKNOWLEDGMENT.fullmatch(original.strip()):
+                continue
             if linked and speaker is None and not anchor.rstrip().endswith("?"):
                 continue
             if any(BRAIN_CREDENTIAL.search(t) or ACTIVE_DISPLAY.search(t) for t in (anchor, original)):
@@ -538,7 +546,9 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
         pairs = len(set(zip(matched, matched[1:])).intersection(query_pairs))
         width = fragment.rindex("\x02") - fragment.index("\x01")
         supports = original.rstrip().endswith("?") == wants_question
-        rank = (coverage, supports, pairs, -int(linked), -bm25, -width, captured, ref)
+        # With equal coverage and the right sentence kind, use evidence that matches in
+        # its own words before a reply whose only lexical support comes from its parent.
+        rank = (coverage, supports, -int(linked), pairs, -bm25, -width, captured, ref)
         if ref not in best or best[ref][0] < rank:
             parent = (anchor_id, anchor, offset) if linked and speaker is None else None
             begin, end = section or (0 if linked else offset, None)
