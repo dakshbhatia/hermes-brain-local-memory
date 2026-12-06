@@ -597,6 +597,83 @@ class PersonalConversation(unittest.TestCase):
         store.change("erase", 5)
         self.assertIsNone(store.original(iris_ref))
 
+    def test_explicit_alfred_file_has_stable_originals_distinct_actors_and_file_grants(self):
+        messages = [
+            {"role": "user", "content": "I’ll paint the cinnabar walkway."},
+            {"role": "assistant", "content": "The paper falcon’s crate is mauve.\nI’ll label it."},
+            {"role": "assistant", "content": "The paper falcon’s crate is mauve.\nI’ll label it."},
+        ]
+        with self.assertRaises(PermissionError):
+            store.import_alfred_chat(messages, 0)
+        store.change("approve_conversation", 0)
+        added = store.import_alfred_chat(messages, 1)
+        ids = added["original_ids"]
+        self.assertEqual((3, 3, 3), (added["added"], added["count"], len(set(ids))))
+        canonical = (
+            b'[["user","'
+            + messages[0]["content"].encode()
+            + b'"],["assistant","'
+            + messages[1]["content"].replace("\n", "\\n").encode()
+            + b'"],["assistant","'
+            + messages[2]["content"].replace("\n", "\\n").encode()
+            + b'"]]'
+        )
+        sha = hashlib.sha256(canonical).hexdigest()
+        self.assertEqual(
+            ids,
+            [
+                hashlib.sha256(("brain.alfred.chat.v1\0" + sha + "\0" + str(i)).encode()).hexdigest()[:16]
+                for i in range(3)
+            ],
+        )
+        self.assertEqual(store.import_alfred_chat(messages, 1), dict(added=0, count=3, original_ids=ids))
+        for i, ref in enumerate(ids):
+            item = store.original(ref)
+            self.assertEqual(item["text"], messages[i]["content"])
+            self.assertEqual(
+                (item["origin"], item["author_role"], item["ordinal"]),
+                ("alfred_chat", messages[i]["role"], i),
+            )
+            self.assertEqual(item["role"], "alfred" if i else "archive_owner")
+            self.assertNotIn("in_reply_to", item)
+        self.assertIn("Alfred (archive):", self.ask("What shade is the paper falcon’s crate?"))
+        self.assertIn("Archive owner:", self.ask("What about the cinnabar walkway?", "o"))
+        self.assertNotIn("Alfred (archive)", self.ask("What did you say about the paper falcon?", "h"))
+        self.assertIsNone(store.promise_source("what did you say you’d do?", "fresh", 1))
+        self.assertIsNone(store.promise_source("what did I say I’d do?", "fresh", 1))
+        self.assertIsNone(store.past_reply_source(("paper", "falcon"), "fresh", 1))
+        store.change("disable", 1)
+        store.change("approve_conversation", 2)
+        self.assertNotIn("Alfred (archive):", self.ask("What shade is the paper falcon’s crate?", "i"))
+        self.assertEqual(store.import_alfred_chat(messages, 3)["added"], 0)
+        self.assertIn("Alfred (archive):", self.ask("Where is the paper falcon?", "r"))
+        store.change("erase", 3)
+        self.assertTrue(all(store.original(ref) is None for ref in ids))
+        with store.database() as db:
+            for tbl in ("alfred_sources", "alfred_grants"):
+                self.assertEqual(db.execute("SELECT count(*) FROM " + tbl).fetchone()[0], 0)
+
+    def test_archive_rejects_an_entire_bad_batch_and_wrong_active_profile(self):
+        store.change("approve_conversation", 0)
+        prefix = {"role": "user", "content": "A valid first message."}
+        for bad in (
+            {"role": "system", "content": "An external role."},
+            {"role": "assistant", "content": "ba_" + "A" * 43},
+            {"role": "assistant", "content": "MEDIA:/private/fictional"},
+            {"role": "assistant", "content": "x" * 98305},
+            {"role": "assistant", "content": "\ud800"},
+            {"role": "user", "content": "x", "id": "invented"},
+        ):
+            with self.assertRaises(ValueError):
+                store.import_alfred_chat([prefix, bad], 1)
+        with self.assertRaises(PermissionError):
+            store.import_alfred_chat([prefix], 1, expected_profile="wrong")
+        with self.assertRaises(PermissionError):
+            store.import_alfred_chat([prefix], 0)
+        self.assertEqual(store.status()["count"], 0)
+        with patch.dict(os.environ, HERMES_HOME=str(Path(self.temp.name) / "other")):
+            self.assertEqual(store.status()["count"], 0)
+
     def test_portable_promise_intent_board(self):
         cases = json.loads((ROOT / "tests/promise-intent-cases.json").read_text(encoding="utf-8"))
         for case in cases:

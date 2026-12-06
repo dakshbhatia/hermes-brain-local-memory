@@ -94,7 +94,97 @@ def database():
                                 "UPDATE memories SET commitment=? WHERE id=?",
                                 (commitment_offset(body) is not None, ref),
                             )
+            db.execute("""CREATE TABLE IF NOT EXISTS alfred_sources (
+                id TEXT PRIMARY KEY, file_sha TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                UNIQUE(file_sha,ordinal))""")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS alfred_grants (file_sha TEXT PRIMARY KEY,generation INTEGER NOT NULL)"
+            )
             yield db
+
+
+ALFRED_LIMIT = 2 * 1024 * 1024
+ALFRED_ROLES = {"user": "archive_owner", "assistant": "alfred"}
+SPEAKER_LABELS = {
+    "human": "User",
+    "assistant": "Hermes (assistant)",
+    "archive_owner": "Archive owner",
+    "alfred": "Alfred (archive)",
+}
+
+
+def import_profile_key():
+    return hashlib.sha256(os.fsencode(plugin_data_dir(NAME).resolve())).hexdigest()
+
+
+def import_alfred_chat(messages, generation, *, expected_profile=None):
+    """Explicitly approve one owner-selected file for this active profile and consent generation."""
+    from agent.redact import redact_sensitive_text
+
+    if type(generation) is not int or type(messages) is not list or not 1 <= len(messages) <= 2000:
+        raise ValueError("Choose a nonempty Alfred chat of up to 2,000 messages.")
+    pairs = []
+    total = 0
+    for item in messages:
+        if type(item) is not dict or set(item) != {"role", "content"}:
+            raise ValueError("Each message must have exactly a role and content.")
+        role, body = item["role"], item["content"]
+        if type(role) is not str or role not in ALFRED_ROLES or type(body) is not str or not body.strip():
+            raise ValueError("Invalid Alfred speaker or message.")
+        try:
+            size = len(body.encode())
+        except UnicodeEncodeError:
+            raise ValueError("Messages must be valid UTF-8.") from None
+        total += size
+        if size > 98304 or total > ALFRED_LIMIT:
+            raise ValueError("The file or one of its messages is too large.")
+        if (
+            BRAIN_CREDENTIAL.search(body)
+            or ACTIVE_DISPLAY.search(body)
+            or redact_sensitive_text(body, force=True) != body
+        ):
+            raise ValueError("The file contains protected text or active display markup.")
+        pairs.append([role, body])
+    packed = json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(packed) > ALFRED_LIMIT:
+        raise ValueError("The chat exceeds 2 MiB.")
+    canonical = json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode()
+    file_sha = hashlib.sha256(canonical).hexdigest()
+    refs = [
+        hashlib.sha256(f"brain.alfred.chat.v1\0{file_sha}\0{i}".encode()).hexdigest()[:16]
+        for i in range(len(pairs))
+    ]
+    with database() as db:
+        state = summary(db)
+        if (
+            not state["include_replies"]
+            or state["generation"] != generation
+            or (expected_profile is not None and expected_profile != import_profile_key())
+        ):
+            raise PermissionError("Review this file again in the enabled profile.")
+        added = 0
+        now = time.time()
+        for pos, ((role, body), ref) in enumerate(zip(pairs, refs)):
+            old = db.execute(
+                """SELECT a.file_sha,a.ordinal,m.speaker,m.text FROM memories m
+                   LEFT JOIN alfred_sources a ON a.id=m.id WHERE m.id=?""",
+                (ref,),
+            ).fetchone()
+            if old is not None:
+                if tuple(old) != (file_sha, pos, ALFRED_ROLES[role], body):
+                    raise ValueError("An Original identifier conflicts with a retained source.")
+                continue
+            save_message(db, ref, "", now, body, ALFRED_ROLES[role])
+            db.execute(
+                "INSERT INTO alfred_sources(id,file_sha,ordinal) VALUES(?,?,?)", (ref, file_sha, pos)
+            )
+            added += 1
+        db.execute(
+            """INSERT INTO alfred_grants(file_sha,generation) VALUES(?,?)
+                      ON CONFLICT(file_sha) DO UPDATE SET generation=excluded.generation""",
+            (file_sha, generation),
+        )
+    return {"added": added, "count": len(refs), "original_ids": refs}
 
 
 def summary(db):
@@ -126,6 +216,8 @@ def change(action, generation):
             db.execute("INSERT INTO memory_search(memory_search) VALUES('delete-all')")
             db.execute("DELETE FROM memories")
             db.execute("DELETE FROM commitment_index_v2")
+            db.execute("DELETE FROM alfred_sources")
+            db.execute("DELETE FROM alfred_grants")
         now = time.time()
         db.execute(
             "UPDATE consent SET enabled=?,generation=generation+1,since=?,assistant_since=? WHERE id=1",
@@ -272,7 +364,7 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, own
             timestamp,
             text,
             speaker,
-            replay_of is None and commitment_offset(text) is not None,
+            speaker in {"human", "assistant"} and replay_of is None and commitment_offset(text) is not None,
             replay_of,
             owner_source,
         ),
@@ -370,6 +462,11 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
                     WHERE memory_search MATCH ? AND a.session_id<>? AND a.replay_of IS NULL
                     AND e.replay_of IS NULL AND (e.speaker='human' OR ?) AND (? IS NULL OR e.speaker=?)
                     AND (NOT ? OR e.commitment=1)
+                    AND (e.speaker IN ('human','assistant') OR EXISTS (
+                        SELECT 1 FROM alfred_sources ar JOIN alfred_grants g USING(file_sha)
+                        JOIN consent c ON c.id=1 AND c.enabled=1 AND c.assistant_since IS NOT NULL
+                           AND g.generation=c.generation
+                        WHERE ar.id=e.id))
                     ORDER BY rank,e.captured_at DESC,e.id LIMIT 48"""
         for ref, original, role, captured, anchor_id, anchor, snippet, bm25 in db.execute(
             query, (expression, session, int(replies), speaker, speaker, int(promise_only))
@@ -520,7 +617,7 @@ def remember_turn(session, native_id, timestamp, text):
                 cuts.append("Same saved turn (question followed by its visible final reply):")
                 cuts.append(labeled_quote(Evidence(parent, question, "human", offset), "User"))
                 seen.add(parent)
-            name = "Hermes (assistant)" if row.speaker == "assistant" else "User"
+            name = SPEAKER_LABELS[row.speaker]
             if intent and intent["mode"] == "offer":
                 (saved_at,) = db.execute(
                     "SELECT captured_at FROM memories WHERE id=?", (row.ref,)
@@ -828,7 +925,9 @@ def original(ref):
         return None
     with database() as db:
         row = db.execute(
-            "SELECT text,captured_at,speaker,owner_source FROM memories WHERE id=?", (ref,)
+            """SELECT m.text,m.captured_at,m.speaker,m.owner_source,a.file_sha,a.ordinal
+               FROM memories m LEFT JOIN alfred_sources a ON a.id=m.id WHERE m.id=?""",
+            (ref,),
         ).fetchone()
     if not row:
         return None
@@ -838,6 +937,17 @@ def original(ref):
         "text": row[0],
         "captured_at": row[1],
         "span": [0, len(row[0].encode())],
+        **(
+            {
+                "origin": "alfred_chat",
+                "author_role": "assistant" if row[2] == "alfred" else "user",
+                "archive_sha256": row[4],
+                "ordinal": row[5],
+                "imported_at": row[1],
+            }
+            if row[4] is not None
+            else {"origin": "native_chat"}
+        ),
         **({"in_reply_to": row[3]} if row[3] else {}),
     }
 
