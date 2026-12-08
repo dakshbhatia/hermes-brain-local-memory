@@ -8,11 +8,12 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from threading import Lock
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from persistence_assembly import open_persistence_reader, profile_scope
 
 from . import storage
+from .routes import dispatch_route
 
 LOCAL_SESSION = re.compile(r"local-[0-9a-f]{64}")
 MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
@@ -142,159 +143,253 @@ def final_text(history, native_id, reply):
 class PendingTurn:
     native_id: str
     timestamp: float
-    generation: int
-    user_digest: bytes
-    source_id: str | None
-    reply_topic: tuple[str, ...] = ()
-    replay_digest: bytes | None = None
-    offered: tuple = ()
+    generation: int | None
+    query: str
+    user_digest: bytes | None
+    route: str | None = None
+    attempts: int = 0
+    in_flight: bool = False
+    recognized: bool = False
+    completed: bytes | None = None
+    footer: str = ""
+    local_receipt: str = ""
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).digest()
+
+
+def field(obj, name):
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def final_completion(response, api_mode):
+    """Recognize only a single ordinary completed text. Never capture provider reasoning."""
+    if api_mode == "chat_completions":
+        choices = field(response, "choices")
+        if not isinstance(choices, (list, tuple)) or len(choices) != 1:
+            return None
+        choice = choices[0]
+        msg = field(choice, "message")
+        if (field(choice, "finish_reason") != "stop" or field(msg, "role") != "assistant"
+                or field(msg, "tool_calls") or field(msg, "function_call")):
+            return None
+        text = field(msg, "content")
+    elif api_mode == "anthropic_messages":
+        blocks = field(response, "content")
+        if (field(response, "role") != "assistant" or field(response, "stop_reason") != "end_turn"
+                or not isinstance(blocks, (list, tuple)) or len(blocks) != 1
+                or field(blocks[0], "type") != "text"):
+            return None
+        text = field(blocks[0], "text")
+    else:
+        return None
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_BYTES:
+        return None
+    try:
+        return digest(text) if len(text.encode()) <= MAX_BYTES else None
+    except UnicodeEncodeError:
+        return None
+
+
+def add_memory(_args=None, **_):
+    return (
+        "Open the Brain Local Memory tab in the dashboard for this Hermes profile. "
+        "Click Add Brain, review the provider and endpoint, and approve. Then start a new chat."
+    )
 
 
 def register(ctx):
     pending = {}
     lock = Lock()
+    failures = (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error)
 
-    def before_model(
-        session_id="",
-        sender_id="",
-        platform="",
-        parent_session_id=None,
-        turn_id="",
-        user_message=None,
-        conversation_history=None,
-        **_,
-    ):
-        if (
-            platform != "cli"
-            or parent_session_id
-            or not hasattr(os, "getuid")
-            or sender_id != f"uid:{os.getuid()}"
-        ):
-            return None
-        if not storage.status()["enabled"]:
-            return None
+    def turn_key(session_id, turn_id, platform):
+        if (platform == "cli" and isinstance(session_id, str) and isinstance(turn_id, str)
+                and 0 < len(turn_id) <= 512):
+            return str(profile_scope().profile_dir), session_id, turn_id
+        return None
+
+    def before_model(session_id="", sender_id="", platform="", parent_session_id=None,
+                     turn_id="", user_message=None, conversation_history=None, **_):
+        key = turn_key(session_id, turn_id, platform)
+        if not key:
+            return
         admitted = foreground_message(
             session_id, sender_id, platform, parent_session_id, user_message, conversation_history
         )
-        if admitted is None or ctx.redact_text(user_message, force=True) != user_message:
-            return None
-        saved_id, timestamp = admitted
-        offered = []
-        context, generation = storage.remember_turn(session_id, saved_id, timestamp, user_message, offered=offered)
-        if generation is not None and isinstance(turn_id, str) and 0 < len(turn_id) <= 512:
-            key = (str(profile_scope().profile_dir), session_id, turn_id)
-            reply_topic = storage.past_reply_topic(user_message)
-            source = (
-                storage.past_reply_source(reply_topic, session_id, generation)
-                if reply_topic
-                else storage.promise_source(user_message, session_id, generation)
-            )
-            with lock:
-                if len(pending) >= 256 and key not in pending:
-                    del pending[next(iter(pending))]
-                pending[key] = PendingTurn(
-                    saved_id,
-                    timestamp,
-                    generation,
-                    hashlib.sha256(user_message.encode()).digest(),
-                    source,
-                    reply_topic,
-                    offered=tuple(offered) if context and source is None else (),
-                )
-            if source is not None:
-                return (
-                    "Brain Local Memory will display the requested Original locally. "
-                    "No history search or tool call is needed for this lookup."
-                )
-        return context or None
-
-    def exact_answer(session_id="", platform="", turn_id="", **_):
-        if platform != "cli" or not isinstance(session_id, str) or not isinstance(turn_id, str):
-            return None
-        key = (str(profile_scope().profile_dir), session_id, turn_id)
+        if admitted is None:
+            return
+        state = storage.status()
+        authorized = (state["enabled"] and state.get("approved_route") is not None
+                      and state.get("approved_route") == state.get("observed_route")
+                      and ctx.redact_text(user_message, force=True) == user_message)
+        native_id, timestamp = admitted
         with lock:
-            turn = pending.get(key)
-        if turn is None or turn.source_id is None:
-            return None
-        try:
-            answer = (
-                storage.replay_past_reply(turn.source_id, turn.reply_topic, session_id, turn.generation)
-                if turn.reply_topic
-                else storage.replay_promise(turn.source_id, turn.generation, session_id)
+            if len(pending) >= 256 and key not in pending:
+                del pending[next(iter(pending))]
+            # An ungranted foreground turn observes the next successful destination only.
+            pending[key] = PendingTurn(
+                native_id, timestamp, state["generation"] if authorized else None,
+                user_message if authorized and len(user_message) <= 4096 else "",
+                digest(user_message) if authorized else None,
             )
-        except (OSError, sqlite3.Error):
-            answer = None
-        if answer is None or ctx.redact_text(answer, force=True) != answer:
-            return "This saved Original is unavailable under the current memory settings."
+        # Never put an Original, excerpt, or stored text in the host's input history.
+
+    def lose_route(key, turn):
         with lock:
             if pending.get(key) is not turn:
-                return None
-            turn.replay_digest = hashlib.sha256(answer.encode()).digest()
-        return answer
-
-    def local_completion(next_call, *, session_id="", platform="", turn_id="", api_mode=""):
-        # The host filters middleware arguments to this signature. We never receive the provider
-        # request body, headers, keys, or other conversations. Pass through once if inapplicable.
-        if api_mode != "chat_completions":
-            return next_call()
-        answer = exact_answer(session_id=session_id, platform=platform, turn_id=turn_id)
-        if answer is None:
-            return next_call()
-        from openai.types.chat import ChatCompletion
-
-        return ChatCompletion.model_validate(
-            {
-                "id": "brain-local-" + uuid4().hex,
-                "created": int(time.time()),
-                "model": "brain-local-memory",
-                "object": "chat.completion",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": answer},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            }
-        )
-
-    def after_model(
-        session_id="",
-        platform="",
-        turn_id="",
-        user_message=None,
-        assistant_response=None,
-        conversation_history=None,
-        **_,
-    ):
-        if (
-            platform != "cli"
-            or not isinstance(turn_id, str)
-            or not isinstance(session_id, str)
-            or not isinstance(user_message, str)
-        ):
-            return
-        key = (str(profile_scope().profile_dir), session_id, turn_id)
-        with lock:
-            claim = pending.pop(key, None)
-        if claim is None:
-            return
-        try:
-            if hashlib.sha256(user_message.encode()).digest() != claim.user_digest:
                 return
-        except UnicodeEncodeError:
-            return
-        reply = final_text(conversation_history, claim.native_id, assistant_response)
-        if reply is not None and ctx.redact_text(reply, force=True) == reply:
-            replay_of = (
-                claim.source_id if hashlib.sha256(reply.encode()).digest() == claim.replay_digest else None
-            )
-            storage.remember_reply(
-                session_id, claim.native_id, claim.timestamp, claim.generation, reply, replay_of, offered=claim.offered
-            )
+            turn.generation = None
+            turn.recognized = False
+            turn.in_flight = False
+            turn.completed = None
+            turn.footer = ""
+            turn.local_receipt = ""
+        try:
+            storage.observe_route(None)
+        except failures:
+            pass
 
+    def dispatch(next_call, *, session_id="", platform="", turn_id="", api_request_id="",
+                 provider=None, base_url=None, api_mode=None):
+        key = turn_key(session_id, turn_id, platform)
+        with lock:
+            turn = pending.get(key)
+        if turn is None:
+            return next_call()
+        # This is the logical recipient of the host attempt. Redirects inside its client
+        # are opaque, so Brain passes exactly the unchanged request and no saved words.
+        try:
+            has_attempt = isinstance(api_request_id, str) and 0 < len(api_request_id) <= 512
+            route = dispatch_route(provider, base_url, api_mode) if has_attempt else None
+            with lock:
+                turn.attempts += 1
+                attempt = turn.attempts
+                if (turn.in_flight or not route or (turn.route is not None and turn.route != route)):
+                    turn.generation = None
+                turn.recognized = False
+                turn.in_flight = True
+                turn.completed = None
+                turn.footer = ""
+                turn.local_receipt = ""
+                turn.route = route
+            prior_route = storage.status().get("observed_route")
+            if prior_route is not None and prior_route != route:
+                storage.observe_route(None)
+        except failures:
+            lose_route(key, turn)
+            return next_call()
+
+        try:
+            response = next_call()
+        except BaseException:
+            lose_route(key, turn)
+            raise
+
+        try:
+            completed = final_completion(response, api_mode)
+            with lock:
+                if pending.get(key) is not turn or turn.attempts != attempt:
+                    return response
+                turn.in_flight = False
+            if not route:
+                lose_route(key, turn)
+            elif completed is not None:
+                state = storage.observe_route(route)
+                with lock:
+                    if pending.get(key) is turn and turn.attempts == attempt:
+                        turn.recognized = True
+                        if (state["enabled"] and state["generation"] == turn.generation
+                                and state.get("approved_route") == route):
+                            turn.completed = completed
+        except failures:
+            lose_route(key, turn)
+        return response
+
+    def append_original(response_text="", session_id="", platform="", turn_id="", **_):
+        key = turn_key(session_id, turn_id, platform)
+        with lock:
+            turn = pending.get(key)
+            if not turn or not turn.completed or not turn.query or not isinstance(response_text, str):
+                return None
+            if digest(response_text) != turn.completed:
+                return None
+        # The dashboard reopens each Original under the active profile. Persistent chat
+        # receives opaque IDs only; it can later be resumed through a different model.
+        topic = storage.past_reply_topic(turn.query)
+        if topic:
+            ref = storage.past_reply_source(topic, session_id, turn.generation, route=turn.route)
+        else:
+            ref = storage.promise_source(turn.query, session_id, turn.generation, route=turn.route)
+        refs = (ref,) if ref else storage.source_refs(
+            session_id, turn.native_id, turn.timestamp, turn.query,
+            route=turn.route, expected_generation=turn.generation,
+        )
+        scope = storage.import_profile_key()
+        links = [f"[Original ⟨B-{ref}⟩](/brain-local?original={ref}&scope={scope})" for ref in refs
+                 if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{16}", ref)]
+        if not links:
+            return None
+        current = storage.status()
+        if (not current["enabled"] or current["generation"] != turn.generation
+                or current.get("approved_route") != turn.route or current.get("observed_route") != turn.route):
+            return None
+        with lock:
+            if pending.get(key) is not turn or turn.in_flight or turn.completed != digest(response_text):
+                return None
+            if ref:
+                # The scoped deterministic match is a local navigation receipt; it must
+                # neither endorse the provider's draft nor turn the draft into a saved reply.
+                turn.local_receipt = "Open the saved Original in the Brain Local Memory dashboard: " + links[0]
+                return turn.local_receipt
+            turn.footer = "\n\nSeparate matches in the Brain Local Memory dashboard: " + " · ".join(links[:3])
+            return response_text + turn.footer
+
+    def after_model(session_id="", platform="", turn_id="", user_message=None,
+                    assistant_response=None, conversation_history=None, **_):
+        key = turn_key(session_id, turn_id, platform)
+        with lock:
+            turn = pending.pop(key, None)
+        if turn is None:
+            return
+        if not turn.recognized:
+            # A bypassed or unrecognized final cannot attest to the destination.
+            storage.observe_route(None)
+            return
+        if (not turn.completed or turn.in_flight or not isinstance(user_message, str)
+                or digest(user_message) != turn.user_digest):
+            return
+        reply = final_text(conversation_history, turn.native_id, assistant_response)
+        if reply is None:
+            return
+        # A navigation-only final is not an assistant utterance about the earlier task.
+        local_only = bool(turn.local_receipt) and reply == turn.local_receipt
+        if not local_only:
+            if turn.footer and reply.endswith(turn.footer):
+                reply = reply[:-len(turn.footer)]
+            if digest(reply) != turn.completed or ctx.redact_text(reply, force=True) != reply:
+                return
+        _, generation = storage.remember_turn(
+            session_id, turn.native_id, turn.timestamp, user_message,
+            route=turn.route, expected_generation=turn.generation,
+        )
+        if generation is not None and not local_only:
+            storage.remember_reply(session_id, turn.native_id, turn.timestamp, generation, reply,
+                                   route=turn.route)
+
+    ctx.register_tool(
+        name="brain_add_memory",
+        toolset="brain_local_setup",
+        schema={
+            "name": "brain_add_memory",
+            "description": "Show the owner how to add local memory to future Hermes chats.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        handler=add_memory,
+        default_platforms=("cli",),
+    )
     ctx.register_hook("pre_llm_call", before_model)
-    ctx.register_middleware("llm_execution", local_completion)
-    ctx.register_hook("transform_llm_output", exact_answer)
+    ctx.register_middleware("llm_execution", dispatch)
+    ctx.register_hook("transform_llm_output", append_original)
     ctx.register_hook("post_llm_call", after_model)

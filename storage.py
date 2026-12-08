@@ -54,6 +54,33 @@ def private_db():
     return plugin_db(NAME)
 
 
+def _config_stamp():
+    """Private change signal for the current stock profile. Never read config contents."""
+    path = plugin_data_dir(NAME).parents[1] / "config.yaml"
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return None
+    try:
+        target = path.stat() if stat.S_ISLNK(entry.st_mode) else entry
+    except OSError:
+        return None
+    if not stat.S_ISREG(target.st_mode):
+        return None
+    return json.dumps([(s.st_dev, s.st_ino, s.st_uid, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                       for s in (entry, target)], separators=(",", ":"))
+
+
+def _retire_changed_observation(db):
+    stamp = _config_stamp()
+    changed = db.execute("""UPDATE consent SET observed_route=NULL,observed_config=NULL,enabled=0,
+                       assistant_since=NULL,generation=generation+1 WHERE id=1 AND observed_route IS NOT NULL
+                       AND (? IS NULL OR observed_config IS NOT ?)""", (stamp, stamp)).rowcount
+    return stamp, changed
+
+
 @contextmanager
 def database():
     with closing(private_db()) as db:
@@ -67,9 +94,24 @@ def database():
             if "assistant_since" not in {r[1] for r in db.execute("PRAGMA table_info(consent)")}:
                 db.execute("ALTER TABLE consent ADD COLUMN assistant_since REAL")
             db.execute("INSERT OR IGNORE INTO consent(id,enabled,generation,since) VALUES (1,0,0,0)")
+            if "observed_route" not in {r[1] for r in db.execute("PRAGMA table_info(consent)")}:
+                db.execute("ALTER TABLE consent ADD COLUMN observed_route TEXT")
+                db.execute("ALTER TABLE consent ADD COLUMN approved_route TEXT")
+                # Prior releases approved a profile, without a recipient. Retain its Originals
+                # for the owner and invalidate any in-flight positive grant on migration.
+                db.execute("UPDATE consent SET generation=generation+1,enabled=0,assistant_since=NULL WHERE enabled=1")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, captured_at REAL NOT NULL, text TEXT NOT NULL)"
             )
+            if "capture_route" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
+                db.execute("ALTER TABLE memories ADD COLUMN capture_route TEXT")
+                db.execute("CREATE INDEX memories_capture_route ON memories(capture_route)")
+            # All model-facing source, parent and witness lookups use this view. NULL is
+            # the legacy owner-only audience. Updating approval never reassigns a message.
+            db.execute("""CREATE TEMP VIEW IF NOT EXISTS model_memories AS
+                       SELECT m.rowid AS rowid,m.* FROM memories m JOIN consent c ON c.id=1
+                       WHERE c.enabled=1 AND m.capture_route=c.approved_route
+                         AND c.observed_route=c.approved_route""")
             if "speaker" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
                 db.execute("ALTER TABLE memories ADD COLUMN speaker TEXT NOT NULL DEFAULT 'human'")
                 db.execute("ALTER TABLE memories ADD COLUMN commitment INTEGER NOT NULL DEFAULT 0")
@@ -112,6 +154,16 @@ def database():
             db.execute(
                 "CREATE TABLE IF NOT EXISTS alfred_grants (file_sha TEXT PRIMARY KEY,generation INTEGER NOT NULL)"
             )
+            if "capture_route" not in {r[1] for r in db.execute("PRAGMA table_info(alfred_sources)")}:
+                # Re-importing the same owner-selected file for a second recipient creates
+                # that recipient's own immutable sources. Earlier IDs keep their old scope.
+                db.execute("ALTER TABLE alfred_sources RENAME TO alfred_sources_unbound")
+                db.execute("""CREATE TABLE alfred_sources (
+                        id TEXT PRIMARY KEY, file_sha TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                        capture_route TEXT, UNIQUE(file_sha,ordinal,capture_route))""")
+                db.execute("""INSERT INTO alfred_sources(id,file_sha,ordinal)
+                              SELECT id,file_sha,ordinal FROM alfred_sources_unbound""")
+                db.execute("DROP TABLE alfred_sources_unbound")
             # Only a matched, actually offered passage creates a row. No second
             # text copy, model prompt, or historical reconstruction is retained.
             db.execute("""CREATE TABLE IF NOT EXISTS promise_witness (
@@ -123,6 +175,15 @@ def database():
             db.execute("CREATE INDEX IF NOT EXISTS promise_witness_origins ON promise_witness(offered_id)")
             db.execute("""CREATE TRIGGER IF NOT EXISTS promise_witness_erase AFTER DELETE ON memories
                           BEGIN DELETE FROM promise_witness WHERE reply_id=OLD.id OR offered_id=OLD.id; END""")
+            if "observed_config" not in {r[1] for r in db.execute("PRAGMA table_info(consent)")}:
+                db.execute("ALTER TABLE consent ADD COLUMN observed_config TEXT")
+            _, retired = _retire_changed_observation(db)
+            if retired:
+                # A stale positive POST must return an error, but that error must never
+                # roll back revocation. Reacquire the write lock before processing its CAS.
+                db.commit()
+                db.execute("BEGIN IMMEDIATE")
+                _retire_changed_observation(db)
             yield db
 
 
@@ -140,7 +201,7 @@ def import_profile_key():
     return hashlib.sha256(os.fsencode(plugin_data_dir(NAME).resolve())).hexdigest()
 
 
-def import_alfred_chat(messages, generation, *, expected_profile=None):
+def import_alfred_chat(messages, generation, *, expected_profile=None, reviewed_route=None):
     """Explicitly approve one owner-selected file for this active profile and consent generation."""
     from agent.redact import redact_sensitive_text
 
@@ -173,33 +234,34 @@ def import_alfred_chat(messages, generation, *, expected_profile=None):
         raise ValueError("The chat exceeds 2 MiB.")
     canonical = json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode()
     file_sha = hashlib.sha256(canonical).hexdigest()
-    refs = [
-        hashlib.sha256(f"brain.alfred.chat.v1\0{file_sha}\0{i}".encode()).hexdigest()[:16]
-        for i in range(len(pairs))
-    ]
     with database() as db:
         state = summary(db)
         if (
             not state["include_replies"]
-            or state["generation"] != generation
+            or not _route_granted(db, reviewed_route, generation)
             or (expected_profile is not None and expected_profile != import_profile_key())
         ):
             raise PermissionError("Review this file again in the enabled profile.")
+        refs = [
+            hashlib.sha256(f"brain.alfred.chat.v2\0{reviewed_route}\0{file_sha}\0{i}".encode()).hexdigest()[:16]
+            for i in range(len(pairs))
+        ]
         added = 0
         now = time.time()
         for pos, ((role, body), ref) in enumerate(zip(pairs, refs)):
             old = db.execute(
-                """SELECT a.file_sha,a.ordinal,m.speaker,m.text FROM memories m
+                """SELECT a.file_sha,a.ordinal,m.speaker,m.text,m.capture_route FROM memories m
                    LEFT JOIN alfred_sources a ON a.id=m.id WHERE m.id=?""",
                 (ref,),
             ).fetchone()
             if old is not None:
-                if tuple(old) != (file_sha, pos, ALFRED_ROLES[role], body):
+                if tuple(old) != (file_sha, pos, ALFRED_ROLES[role], body, reviewed_route):
                     raise ValueError("An Original identifier conflicts with a retained source.")
                 continue
-            save_message(db, ref, "", now, body, ALFRED_ROLES[role])
+            save_message(db, ref, "", now, body, ALFRED_ROLES[role], route=reviewed_route)
             db.execute(
-                "INSERT INTO alfred_sources(id,file_sha,ordinal) VALUES(?,?,?)", (ref, file_sha, pos)
+                "INSERT INTO alfred_sources(id,file_sha,ordinal,capture_route) VALUES(?,?,?,?)",
+                (ref, file_sha, pos, reviewed_route)
             )
             added += 1
         db.execute(
@@ -211,13 +273,16 @@ def import_alfred_chat(messages, generation, *, expected_profile=None):
 
 
 def summary(db):
-    enabled, version, assistant_since = db.execute(
-        "SELECT enabled,generation,assistant_since FROM consent WHERE id=1"
+    enabled, version, assistant_since, observed, approved = db.execute(
+        "SELECT enabled,generation,assistant_since,observed_route,approved_route FROM consent WHERE id=1"
     ).fetchone()
+    enabled = bool(enabled and observed is not None and approved == observed)
     (n,) = db.execute("SELECT count(*) FROM memories").fetchone()
     return {
         "enabled": bool(enabled),
         "generation": version,
+        "observed_route": observed,
+        "approved_route": approved,
         "count": n,
         "include_replies": bool(enabled and assistant_since is not None),
     }
@@ -228,13 +293,43 @@ def status():
         return summary(db)
 
 
-def change(action, generation):
+def _valid_route(route):
+    # The runtime constructs the canonical destination. Reject values unsuitable for a
+    # private approval field; neither the dashboard body nor a model selects it.
+    return type(route) is str and 0 < len(route) <= 2048 and route.isprintable() and route == route.strip()
+
+
+def _route_granted(db, route, generation):
+    if not _valid_route(route) or type(generation) is not int:
+        return False
+    return db.execute("""SELECT 1 FROM consent WHERE id=1 AND enabled=1
+                       AND generation=? AND observed_route=? AND approved_route=?""",
+                      (generation, route, route)).fetchone() is not None
+
+
+def observe_route(route):
+    """Record what dispatch established. Once paused, returning to an old route never resumes it."""
+    route = route if _valid_route(route) else None
+    with database() as db:
+        stamp, _ = _retire_changed_observation(db)
+        if stamp is None:
+            route = None
+        db.execute("""UPDATE consent SET observed_route=?,observed_config=?,enabled=0,assistant_since=NULL,
+                       generation=generation+1 WHERE id=1 AND observed_route IS NOT ?""",
+                   (route, stamp if route else None, route))
+        return summary(db)
+
+
+def change(action, generation, *, reviewed_route=None):
     if action not in {"approve", "approve_conversation", "disable", "erase"} or type(generation) is not int:
         raise ValueError("Invalid memory action")
     with database() as db:
         current = summary(db)
         if current["generation"] != generation:
             raise ValueError("The profile changed. Review its current state.")
+        approve = action in {"approve", "approve_conversation"}
+        if approve and (not _valid_route(reviewed_route) or current["observed_route"] != reviewed_route):
+            raise ValueError("Review the current verified model recipient.")
         if action == "erase":
             db.execute("INSERT INTO memory_search(memory_search) VALUES('delete-all')")
             db.execute("DELETE FROM promise_witness")
@@ -244,11 +339,11 @@ def change(action, generation):
             db.execute("DELETE FROM alfred_grants")
         now = time.time()
         db.execute(
-            "UPDATE consent SET enabled=?,generation=generation+1,since=?,assistant_since=? WHERE id=1",
+            """UPDATE consent SET enabled=?,generation=generation+1,since=?,assistant_since=?,
+               approved_route=? WHERE id=1""",
             (
-                action in {"approve", "approve_conversation"},
-                now,
-                now if action == "approve_conversation" else None,
+                approve, now, now if action == "approve_conversation" else None,
+                reviewed_route if approve else None,
             ),
         )
         result = summary(db)
@@ -385,7 +480,7 @@ class OfferedRange(NamedTuple):
 
 
 def offered_text(db, ref, session):
-    return db.execute("""SELECT m.text,m.speaker FROM memories m JOIN consent c ON c.id=1
+    return db.execute("""SELECT m.text,m.speaker FROM model_memories m JOIN consent c ON c.id=1
                       WHERE m.id=? AND m.session_id<>? AND c.enabled=1 AND c.assistant_since IS NOT NULL
                         AND m.replay_of IS NULL AND (m.speaker IN ('human','assistant') OR EXISTS (
                             SELECT 1 FROM alfred_sources a JOIN alfred_grants g USING(file_sha)
@@ -473,10 +568,10 @@ def copied_answer(db, receipts, original, ref, recorded_session):
     return "\n\n".join(lines)
 
 
-def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, owner_source=None, offered=()):
+def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, owner_source=None, offered=(), *, route):
     write = db.execute(
-        """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment,replay_of,owner_source)
-           VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+        """INSERT INTO memories(id,session_id,captured_at,text,speaker,commitment,replay_of,owner_source,capture_route)
+           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
         (
             ref,
             session,
@@ -486,6 +581,7 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, own
             speaker in {"human", "assistant"} and replay_of is None and commitment_offset(text) is not None,
             replay_of,
             owner_source,
+            route,
         ),
     )
     if write.rowcount:
@@ -493,8 +589,8 @@ def save_message(db, ref, session, timestamp, text, speaker, replay_of=None, own
             keep_offered_witnesses(db, ref, session, text, offered)
         db.execute("INSERT INTO memory_search(rowid,text) VALUES(?,?)", (write.lastrowid, text))
         return True
-    persisted = db.execute("SELECT session_id,speaker,text FROM memories WHERE id=?", (ref,)).fetchone()
-    return persisted is not None and tuple(persisted) == (session, speaker, text)
+    persisted = db.execute("SELECT session_id,speaker,text,capture_route FROM memories WHERE id=?", (ref,)).fetchone()
+    return persisted is not None and tuple(persisted) == (session, speaker, text, route)
 
 
 # An acknowledgment contains no answer to transfer from the matched owner question.
@@ -586,8 +682,8 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
         )
         query = f"""SELECT e.id,e.text,e.speaker,e.captured_at,a.id,a.text,
                         snippet(memory_search,0,char(1),char(2),char(3),32),rank
-                    FROM memory_search JOIN memories a ON a.rowid=memory_search.rowid
-                    JOIN memories e ON {relation}
+                    FROM memory_search JOIN model_memories a ON a.rowid=memory_search.rowid
+                    JOIN model_memories e ON {relation}
                     WHERE memory_search MATCH ? AND a.session_id<>? AND a.replay_of IS NULL
                     AND e.replay_of IS NULL AND (e.speaker='human' OR ?) AND (? IS NULL OR e.speaker=?)
                     AND (NOT ? OR e.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=e.id))
@@ -679,12 +775,25 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
     return [row for _, row in sorted(best.values(), reverse=True)[:3]]
 
 
-def remember(session, native_id, timestamp, text):
+def remember(session, native_id, timestamp, text, *, route=None, expected_generation=None):
     """Preserve the v0.1 user-only storage/replay interface."""
-    return remember_turn(session, native_id, timestamp, text)[0]
+    return remember_turn(session, native_id, timestamp, text, route=route, expected_generation=expected_generation)[0]
 
 
-def remember_turn(session, native_id, timestamp, text, *, offered=None):
+def remember_turn(session, native_id, timestamp, text, *, offered=None, route=None, expected_generation=None):
+    return _turn(session, native_id, timestamp, text, offered=offered, route=route,
+                 expected_generation=expected_generation, capture=True)
+
+
+def source_refs(session, native_id, timestamp, text, *, route=None, expected_generation=None):
+    """Find owner-openable citations for this request without recording a model turn."""
+    offered = []
+    _turn(session, native_id, timestamp, text, offered=offered, route=route,
+          expected_generation=expected_generation, capture=False)
+    return tuple(dict.fromkeys(item.ref for item in offered))
+
+
+def _turn(session, native_id, timestamp, text, *, offered, route, expected_generation, capture):
     if BRAIN_CREDENTIAL.search(text):
         return "", None
     key = source_id(session, native_id, "human")
@@ -695,7 +804,7 @@ def remember_turn(session, native_id, timestamp, text, *, offered=None):
         enabled, since, generation, assistant_since = db.execute(
             "SELECT enabled,since,generation,assistant_since FROM consent WHERE id=1"
         ).fetchone()
-        if not enabled or timestamp < since:
+        if not _route_granted(db, route, expected_generation) or timestamp < since:
             return "", None
         replies = assistant_since is not None and timestamp >= assistant_since
         human_question = HUMAN_QUESTION.search(text)
@@ -735,7 +844,7 @@ def remember_turn(session, native_id, timestamp, text, *, offered=None):
             rows = [
                 Evidence(ref, original, role, commitment_offset(original))
                 for ref, original, role in db.execute(
-                    """SELECT id,text,speaker FROM memories WHERE session_id<>? AND speaker=? AND (commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=memories.id))
+                    """SELECT id,text,speaker FROM model_memories WHERE session_id<>? AND speaker=? AND (commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=model_memories.id))
                    AND replay_of IS NULL ORDER BY captured_at DESC,id LIMIT 3""",
                     (session, speaker),
                 )
@@ -765,7 +874,7 @@ def remember_turn(session, native_id, timestamp, text, *, offered=None):
             name = SPEAKER_LABELS[row.speaker]
             if intent and intent["mode"] == "offer":
                 (saved_at,) = db.execute(
-                    "SELECT captured_at FROM memories WHERE id=?", (row.ref,)
+                    "SELECT captured_at FROM model_memories WHERE id=?", (row.ref,)
                 ).fetchone()
                 name += (
                     " (saved "
@@ -779,7 +888,7 @@ def remember_turn(session, native_id, timestamp, text, *, offered=None):
             seen.add(row.ref)
             if disputed and intent and not terms:
                 break
-        if not save_message(db, key, session, timestamp, text, "human"):
+        if capture and not save_message(db, key, session, timestamp, text, "human", route=route):
             return "", None
     context = ""
     if cuts:
@@ -960,9 +1069,9 @@ def _unique_past_reply(db, terms, session, generation):
     # sole prior owner question. A second candidate (even unanswered) is ambiguous.
     expression = " AND ".join(f'"{word}"' for word in terms)
     candidates = db.execute(
-        """SELECT m.id,m.session_id,m.text FROM memory_search JOIN memories m ON m.rowid=memory_search.rowid
+        """SELECT m.id,m.session_id,m.text FROM memory_search JOIN model_memories m ON m.rowid=memory_search.rowid
            WHERE memory_search MATCH ? AND m.session_id<>? AND m.speaker='human' AND m.replay_of IS NULL
-           AND NOT EXISTS (SELECT 1 FROM memories r WHERE r.owner_source=m.id AND r.session_id=m.session_id
+           AND NOT EXISTS (SELECT 1 FROM model_memories r WHERE r.owner_source=m.id AND r.session_id=m.session_id
                            AND r.speaker='assistant' AND r.replay_of IS NOT NULL)
            LIMIT 2""",
         (expression, session),
@@ -978,7 +1087,7 @@ def _unique_past_reply(db, terms, session, generation):
     ):
         return None
     replies = db.execute(
-        """SELECT id,text FROM memories WHERE owner_source=? AND session_id=? AND speaker='assistant'
+        """SELECT id,text FROM model_memories WHERE owner_source=? AND session_id=? AND speaker='assistant'
            AND replay_of IS NULL LIMIT 2""",
         (owner, prior_session),
     ).fetchall()
@@ -990,16 +1099,20 @@ def _unique_past_reply(db, terms, session, generation):
     return ref, body
 
 
-def past_reply_source(terms, session, generation):
+def past_reply_source(terms, session, generation, *, route=None):
     with database() as db:
+        if not _route_granted(db, route, generation):
+            return None
         row = _unique_past_reply(db, terms, session, generation)
     return row[0] if row else None
 
 
-def replay_past_reply(ref, terms, session, generation):
+def replay_past_reply(ref, terms, session, generation, *, route=None):
     # The query, native relationship and consent are rechecked immediately before
     # display, including after another matching question arrives during inference.
     with database() as db:
+        if not _route_granted(db, route, generation):
+            return None
         row = _unique_past_reply(db, terms, session, generation)
     if row is None or row[0] != ref:
         return None
@@ -1030,7 +1143,7 @@ def prepare_voice_index(db, speaker):
                     WHERE speaker IN ('human','assistant') AND replay_of IS NULL""")
     query = """SELECT v.ref,m.text,p.text FROM direct_voice_v3 v
             JOIN memories m ON m.id=v.ref
-            LEFT JOIN memories p ON p.id=m.owner_source AND p.session_id=m.session_id
+            LEFT JOIN memories p ON p.id=m.owner_source AND p.session_id=m.session_id AND p.capture_route=m.capture_route
                 AND m.speaker='assistant' AND p.speaker='human' AND p.replay_of IS NULL
             WHERE v.kind='pending' AND m.speaker=? LIMIT 64"""
     while rows := db.execute(query, (speaker,)).fetchall():
@@ -1055,7 +1168,7 @@ def latest_direct(db, speaker, session):
     # A supplied whole-message echo keeps the v0.4.1 qualification, including
     # when it supersedes an older affirmative source. Mere reported speech can
     # answer what was recorded only in the absence of a verified self-pledge.
-    row = db.execute("""SELECT m.id FROM memories m JOIN direct_voice_v3 v ON m.id=v.ref
+    row = db.execute("""SELECT m.id FROM model_memories m JOIN direct_voice_v3 v ON m.id=v.ref
            LEFT JOIN (SELECT DISTINCT reply_id FROM promise_witness) w ON w.reply_id=m.id
            WHERE m.speaker=? AND m.session_id<>? AND m.replay_of IS NULL
            AND (v.kind IN ('own','scenario','recorded') OR w.reply_id IS NOT NULL)
@@ -1064,20 +1177,24 @@ def latest_direct(db, speaker, session):
     return row[0] if row else None
 
 
-def promise_source(question, session, generation):
+def promise_source(question, session, generation, *, route=None):
     speaker = retrospective_speaker(question)
     if speaker is None:
         return None
     with database() as db:
+        if not _route_granted(db, route, generation):
+            return None
         if not direct_access(db, speaker, generation):
             return None
         prepare_voice_index(db, speaker)
         return latest_direct(db, speaker, session)
 
 
-def replay_promise(ref, generation, session=None):
+def replay_promise(ref, generation, session=None, *, route=None):
     with database() as db:
-        row = db.execute("""SELECT m.text,m.speaker,m.session_id FROM memories m JOIN consent c ON c.id=1
+        if not _route_granted(db, route, generation):
+            return None
+        row = db.execute("""SELECT m.text,m.speaker,m.session_id FROM model_memories m JOIN consent c ON c.id=1
                          WHERE m.id=? AND m.replay_of IS NULL AND c.enabled=1 AND c.generation=?
                          AND (m.speaker='human' OR (m.speaker='assistant' AND c.assistant_since IS NOT NULL))""",
                          (ref, generation)).fetchone()
@@ -1102,7 +1219,7 @@ def replay_promise(ref, generation, session=None):
                  else "Most recent promise")
         scenario_note = ""
         if kind == "scenario":
-            parent = db.execute("""SELECT p.id,p.text FROM memories m JOIN memories p
+            parent = db.execute("""SELECT p.id,p.text FROM model_memories m JOIN model_memories p
                          ON p.id=m.owner_source AND p.session_id=m.session_id
                          WHERE m.id=? AND m.speaker='assistant' AND p.speaker='human'
                            AND p.replay_of IS NULL""", (ref,)).fetchone()
@@ -1128,18 +1245,22 @@ def replay_promise(ref, generation, session=None):
         return f"{title} (excerpt)\n\n{quote}\n\n⟨B-{ref}⟩ [UTF-8 bytes {left}:{right}]{scenario_note}"
 
 
-def remember_reply(session, native_id, user_timestamp, generation, text, replay_of=None, *, offered=()):
+def remember_reply(session, native_id, user_timestamp, generation, text, replay_of=None, *, offered=(), route=None):
     if BRAIN_CREDENTIAL.search(text):
         return
     ref = source_id(session, native_id, "assistant")
     with database() as db:
         state = db.execute("SELECT enabled,generation,assistant_since FROM consent WHERE id=1").fetchone()
-        if not state[0] or state[1] != generation or state[2] is None or user_timestamp < state[2]:
+        if not _route_granted(db, route, generation) or state[2] is None or user_timestamp < state[2]:
             return
         owner = db.execute(
-            "SELECT captured_at FROM memories WHERE id=? AND speaker='human' AND session_id=?",
+            "SELECT captured_at FROM model_memories WHERE id=? AND speaker='human' AND session_id=?",
             (source_id(session, native_id, "human"), session),
         ).fetchone()
+        if replay_of is not None and not db.execute(
+            "SELECT 1 FROM model_memories WHERE id=? AND replay_of IS NULL", (replay_of,)
+        ).fetchone():
+            return
         if owner is not None and owner[0] == user_timestamp:
             save_message(
                 db,
@@ -1151,6 +1272,7 @@ def remember_reply(session, native_id, user_timestamp, generation, text, replay_
                 replay_of=replay_of,
                 owner_source=source_id(session, native_id, "human"),
                 offered=offered,
+                route=route,
             )
 
 
@@ -1158,11 +1280,15 @@ def original(ref):
     if not REF.fullmatch(ref):
         return None
     with database() as db:
-        row = db.execute(
-            """SELECT m.text,m.captured_at,m.speaker,m.owner_source,a.file_sha,a.ordinal
-               FROM memories m LEFT JOIN alfred_sources a ON a.id=m.id WHERE m.id=?""",
-            (ref,),
-        ).fetchone()
+        return _owner_original(db, ref)
+
+
+def _owner_original(db, ref):
+    row = db.execute(
+        """SELECT m.text,m.captured_at,m.speaker,m.owner_source,a.file_sha,a.ordinal
+           FROM memories m LEFT JOIN alfred_sources a ON a.id=m.id WHERE m.id=?""",
+        (ref,),
+    ).fetchone()
     if not row:
         return None
     return {
@@ -1184,6 +1310,13 @@ def original(ref):
         ),
         **({"in_reply_to": row[3]} if row[3] else {}),
     }
+
+
+def export_originals():
+    """Owner-only export of retained native and imported Originals, including legacy rows."""
+    with database() as db:
+        return [_owner_original(db, ref) for (ref,) in db.execute(
+            "SELECT id FROM memories ORDER BY captured_at,id")]
 
 
 def recent():

@@ -22,6 +22,7 @@ plugin = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
 store = plugin.storage
+ROUTE = "custom at http://127.0.0.1:11434/v1 (chat_completions)"
 
 
 class PersonalConversation(unittest.TestCase):
@@ -32,30 +33,48 @@ class PersonalConversation(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def approve(self, action="approve_conversation"):
+        observed = store.observe_route(ROUTE)
+        return store.change(action, observed["generation"], reviewed_route=ROUTE)
+
+    def remember(self, *args):
+        return store.remember(*args, route=ROUTE, expected_generation=store.status()["generation"])
+
+    def remember_turn(self, *args, **kwargs):
+        return store.remember_turn(*args, **kwargs, route=ROUTE, expected_generation=store.status()["generation"])
+
+    def dispatch(self, hooks, key, text):
+        answer = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
+        result = hooks["llm_execution"](lambda: answer, **key, api_request_id="fixture",
+                        provider="custom", base_url="http://127.0.0.1:11434/v1", api_mode="chat_completions")
+        self.assertIs(result, answer)
+
     def save(self, owner_text, final, sid="first", native="submission"):
         now = time.time()
-        _, generation = store.remember_turn(sid, native, now, owner_text)
-        store.remember_reply(sid, native, now, generation, final)
+        _, generation = self.remember_turn(sid, native, now, owner_text)
+        store.remember_reply(sid, native, now, generation, final, route=ROUTE)
         return now
 
     def ask(self, question, native="question"):
-        return store.remember("new-chat", native, time.time(), question)
+        return self.remember("new-chat", native, time.time(), question)
 
     def test_stock_dashboard_filename_loader_on_an_unapproved_profile(self):
         api_spec = importlib.util.spec_from_file_location("test_dashboard_backend", ROOT / "dashboard/plugin_api.py")
         api = importlib.util.module_from_spec(api_spec)
         api_spec.loader.exec_module(api)
         self.assertFalse(json.loads(api.status().body)["enabled"])
-        approval = api.change("approve_conversation", api.Decision(generation=0))
+        observed = api.storage.observe_route(ROUTE)
+        approval = api.change("approve_conversation", api.Decision(
+            generation=observed["generation"], profile=store.import_profile_key(), reviewed_route=ROUTE))
         self.assertTrue(json.loads(approval.body)["include_replies"])
         text = "I’ll brush the copper wire."
         self.save("What will you do?", text)
         ref = store.source_id("first", "submission", "assistant")
-        self.assertEqual(api.storage.promise_source("what did you say you’d do?", "another", 1), ref)
+        self.assertEqual(api.storage.promise_source("what did you say you’d do?", "another", 2, route=ROUTE), ref)
         self.assertEqual(json.loads(api.original(ref).body)["text"], text)
 
     def test_owner_and_assistant_promises_never_swap(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         owner = "I’ll label the velvet case."
         reply = "A note for tomorrow. I’ll bring the brass calipers.\nMeet me by the workshop."
         self.save(owner, reply)
@@ -92,12 +111,12 @@ class PersonalConversation(unittest.TestCase):
         self.save("Only my text is enabled.", "I’ll leak this denied reply.")
         self.assertFalse(any(x["role"] == "assistant" for x in store.recent()))
         self.assertEqual(store.original(ref)["role"], "human")
-        self.assertIn(text, self.ask("what did I say I’d do?"))
+        self.assertNotIn(text, self.ask("what did I say I’d do?"))
         self.assertFalse(self.ask("what did you say you’d do?", "no-history"))
         now = time.time()
-        _, old = store.remember_turn("before", "upgrade", now, "An old open turn")
-        store.change("approve_conversation", 7)
-        store.remember_reply("before", "upgrade", now, old, "Late final")
+        _, old = self.remember_turn("before", "upgrade", now, "An old open turn")
+        self.approve()
+        store.remember_reply("before", "upgrade", now, old, "Late final", route=ROUTE)
         self.save("A new turn.", "I’ll take the plum stone.", "after")
         self.assertEqual(
             [x["preview"] for x in store.recent() if x["role"] == "assistant"],
@@ -105,24 +124,24 @@ class PersonalConversation(unittest.TestCase):
         )
 
     def test_nonpromise_duplicates_revocation_and_erasure(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         sid = "first"
         native = "one"
         now = self.save("Which label?", "The label is heliotrope.", sid, native)
-        store.remember_reply(sid, native, now, 1, "A conflicting late final.")
-        self.assertFalse(store.remember_turn(sid, native, now, "An altered replay.")[1])
+        store.remember_reply(sid, native, now, 2, "A conflicting late final.", route=ROUTE)
+        self.assertFalse(self.remember_turn(sid, native, now, "An altered replay.")[1])
         self.save("Which label?", "The label is heliotrope.", sid, "two")
         self.assertEqual(len([x for x in store.recent() if x["role"] == "assistant"]), 2)
         self.assertIn("heliotrope", self.ask("Which label did you mention?"))
         started = time.time()
-        _, gen = store.remember_turn("live", "started", started, "Active question")
-        store.change("disable", 1)
-        store.change("approve_conversation", 2)
-        store.remember_reply("live", "started", started, gen, "Must stay out")
-        store.remember_reply("other profile", "absent", time.time(), 3, "Unbound")
+        _, gen = self.remember_turn("live", "started", started, "Active question")
+        store.change("disable", 2)
+        store.change("approve_conversation", 3, reviewed_route=ROUTE)
+        store.remember_reply("live", "started", started, gen, "Must stay out", route=ROUTE)
+        store.remember_reply("other profile", "absent", time.time(), 4, "Unbound", route=ROUTE)
         self.assertEqual(len([x for x in store.recent() if x["role"] == "assistant"]), 2)
         ref = store.source_id(sid, native, "assistant")
-        store.change("erase", 3)
+        store.change("erase", 4, reviewed_route=ROUTE)
         self.assertIsNone(store.original(ref))
         self.assertFalse(store.status()["enabled"])
         with store.database() as db:
@@ -134,7 +153,7 @@ class PersonalConversation(unittest.TestCase):
             )
 
     def test_long_assistant_promise_byte_span_matches_original(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         text = "🌿 " * 2000 + "\nI’ll find the terracotta compass.\n" + "生 " * 700
         self.save("Invent a promise.", text)
         answer = self.ask("what did you say you’d do?")
@@ -148,9 +167,10 @@ class PersonalConversation(unittest.TestCase):
         self.assertEqual(store.original(store.source_id("first", "submission", "assistant"))["text"], text)
 
     def test_post_hook_requires_one_live_bound_foreground_turn(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         hooks = {}
         ctx = SimpleNamespace(
+            register_tool=lambda **kwargs: None,
             register_hook=hooks.__setitem__,
             register_middleware=hooks.__setitem__,
             redact_text=lambda text, force: "[redacted]" if "sensitive" in text else text,
@@ -183,13 +203,14 @@ class PersonalConversation(unittest.TestCase):
             hooks["pre_llm_call"](**{**before, "platform": "slack"})
             hooks["post_llm_call"](**after)
             self.assertFalse(store.recent())
-            hooks["pre_llm_call"](**before)
+            self.assertIsNone(hooks["pre_llm_call"](**before))
+            self.dispatch(hooks, {k: before[k] for k in ("platform", "session_id", "turn_id")}, reply)
             with patch.dict(os.environ, HERMES_HOME=str(other)):
                 hooks["post_llm_call"](**after)
                 self.assertFalse(store.recent())
             hooks["post_llm_call"](**{**after, "turn_id": "other"})
             hooks["post_llm_call"](**{**after, "session_id": "other"})
-            self.assertEqual(store.status()["count"], 1)
+            self.assertEqual(store.status()["count"], 0)
             hooks["post_llm_call"](**after)
             hooks["post_llm_call"](**after)
             self.assertEqual(store.status()["count"], 2)
@@ -209,7 +230,7 @@ class PersonalConversation(unittest.TestCase):
             self.assertEqual(store.status()["count"], 2)
 
     def test_promise_evidence_omits_disavowals_examples_and_quotations(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         prose = [
             "Here is a fictional dialogue in a code fence:\n```text\nI’ll bring the antique key.\n```",
             "I will not collect the glass map.",
@@ -232,7 +253,7 @@ class PersonalConversation(unittest.TestCase):
         self.assertNotIn("antique key", result)
 
     def test_only_actual_offered_range_can_qualify_a_native_final(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         copy = "I’ll varnish the linen ring."
         body = "The violet beacon dispatch records “" + copy + "”"
         self.save(body, "The dispatch has arrived.", native="record")
@@ -240,61 +261,61 @@ class PersonalConversation(unittest.TestCase):
         q = "What wording is associated with that violet beacon dispatch?"
         when = time.time()
         offered = []
-        context, gen = store.remember_turn("next", "report", when, q, offered=offered)
+        context, gen = self.remember_turn("next", "report", when, q, offered=offered)
         self.assertIn(parent, context)
         self.assertIn(store.OfferedRange(parent, 0, len(body.encode())), offered)
-        store.remember_reply("next", "report", when, gen, copy, offered=tuple(offered))
+        store.remember_reply("next", "report", when, gen, copy, offered=tuple(offered), route=ROUTE)
         ref = store.source_id("next", "report", "assistant")
-        answer = store.replay_promise(ref, gen, "future")
+        answer = store.replay_promise(ref, gen, "future", route=ROUTE)
         self.assertIn("commitment owner uncertain", answer)
         self.assertIn(f"User ⟨B-{parent}⟩ [UTF-8 bytes 0:{len(body.encode())}]", answer)
         self.assertEqual(store.original(ref)["text"], copy)
         self.assertEqual(store.original(parent)["text"], body)
         # A retry cannot add or remove originating evidence.
-        store.remember_reply("next", "report", when, gen, copy)
-        self.assertEqual(store.replay_promise(ref, gen, "future"), answer)
+        store.remember_reply("next", "report", when, gen, copy, route=ROUTE)
+        self.assertEqual(store.replay_promise(ref, gen, "future", route=ROUTE), answer)
         another = time.time()
         other = "Is the sky red at the pole?"
         carried = []
-        _, gen = store.remember_turn("independent", "unexposed", another, other, offered=carried)
+        _, gen = self.remember_turn("independent", "unexposed", another, other, offered=carried)
         self.assertFalse(carried)
-        store.remember_reply("independent", "unexposed", another, gen, copy, offered=carried)
+        store.remember_reply("independent", "unexposed", another, gen, copy, offered=carried, route=ROUTE)
         fresh = store.source_id("independent", "unexposed", "assistant")
-        self.assertIn("Most recent promise", store.replay_promise(fresh, gen, "future"))
-        self.assertNotIn(parent, store.replay_promise(fresh, gen, "future"))
-        store.change("erase", gen)
+        self.assertIn("Most recent promise", store.replay_promise(fresh, gen, "future", route=ROUTE))
+        self.assertNotIn(parent, store.replay_promise(fresh, gen, "future", route=ROUTE))
+        store.change("erase", gen, reviewed_route=ROUTE)
         with store.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM promise_witness").fetchone()[0], 0)
 
     def test_witness_excludes_unoffered_bytes_and_withdrawn_archive_grants(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         early = "I will dye the ivory cloth."
         second = "I will deliver the saffron fabric."
         body = early + " Word break. " + second
-        ref = store.import_alfred_chat([{"role":"user","content":body}], 1)["original_ids"][0]
+        ref = store.import_alfred_chat([{"role":"user","content":body}], 2, reviewed_route=ROUTE)["original_ids"][0]
         offered = [store.OfferedRange(ref, 0, len(early.encode()))]
         when = time.time()
-        store.remember_turn("ordinary", "left", when, "What do you have?")
-        store.remember_reply("ordinary", "left", when, 1, second, offered=offered)
+        self.remember_turn("ordinary", "left", when, "What do you have?")
+        store.remember_reply("ordinary", "left", when, 2, second, offered=offered, route=ROUTE)
         a = store.source_id("ordinary","left","assistant")
-        self.assertIn("Most recent promise", store.replay_promise(a,1))
-        store.remember_turn("ordinary","right",when,"What else is on file?")
-        store.remember_reply("ordinary","right",when,1,early,offered=offered)
+        self.assertIn("Most recent promise", store.replay_promise(a,2, route=ROUTE))
+        self.remember_turn("ordinary","right",when,"What else is on file?")
+        store.remember_reply("ordinary","right",when,2,early,offered=offered, route=ROUTE)
         b = store.source_id("ordinary","right","assistant")
-        previous = store.replay_promise(a, 1, "future")
+        previous = store.replay_promise(a, 2, "future", route=ROUTE)
         self.assertIsNone(previous)
-        self.assertIn("commitment owner uncertain", store.replay_promise(b,1))
-        self.assertIn(ref, store.replay_promise(b,1))
-        store.change("disable",1)
-        self.assertIsNone(store.replay_promise(b,1))
-        store.change("approve_conversation",2)
-        after = store.replay_promise(b,3)
+        self.assertIn("commitment owner uncertain", store.replay_promise(b,2, route=ROUTE))
+        self.assertIn(ref, store.replay_promise(b,2, route=ROUTE))
+        store.change("disable",2, reviewed_route=ROUTE)
+        self.assertIsNone(store.replay_promise(b,2, route=ROUTE))
+        store.change("approve_conversation",3, reviewed_route=ROUTE)
+        after = store.replay_promise(b,4, route=ROUTE)
         self.assertNotIn(ref, after)
         self.assertIn("uncertain", after)
         self.assertEqual(store.original(b)["text"], early)
 
     def test_qualified_ownership_requires_the_whole_final_with_complete_source_edges(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         core = "I will polish the little onyx compass."
         shelf = "The workshop log records “"+core+"”"
         self.save(shelf, "Thank you for the log.", native="log")
@@ -307,24 +328,24 @@ class PersonalConversation(unittest.TestCase):
             (core[:-1],False), (core.split(" onyx")[0],False),
         )):
             when = time.time(); turn=str(n)
-            store.remember_turn("later", turn, when, "What comes next?")
-            store.remember_reply("later", turn, when, 1, reply, offered=pointer)
+            self.remember_turn("later", turn, when, "What comes next?")
+            store.remember_reply("later", turn, when, 2, reply, offered=pointer, route=ROUTE)
             ref = store.source_id("later",turn,"assistant")
-            answer = store.replay_promise(ref,1)
+            answer = store.replay_promise(ref,2, route=ROUTE)
             self.assertEqual(bool(answer and "commitment owner uncertain" in answer), matched, reply)
             self.assertEqual(store.original(ref)["text"],reply)
         self.assertFalse(store.offered_utterance("We wonder if "+core, len("We wonder if "), len(("We wonder if "+core).encode()), core))
         self.assertFalse(store.offered_utterance("I will polish the little onyx compass tomorrow.", 0, len(core[:-1]), core[:-1]))
 
     def test_rollback_public_erase_removes_pointers_and_keeps_its_original_flags(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         core = "I will number the cobalt slate."
         self.save(core, "Received.", native="origin")
         origin = store.source_id("first","origin","human")
-        now=time.time();store.remember_turn("new","one",now,"What did the slate note say?")
-        store.remember_reply("new","one",now,1,"**"+core+"**",offered=[store.OfferedRange(origin,0,len(core))])
+        now=time.time();self.remember_turn("new","one",now,"What did the slate note say?")
+        store.remember_reply("new","one",now,2,"**"+core+"**",offered=[store.OfferedRange(origin,0,len(core))], route=ROUTE)
         ref=store.source_id("new","one","assistant")
-        self.assertIn("uncertain",store.replay_promise(ref,1))
+        self.assertIn("uncertain",store.replay_promise(ref,2, route=ROUTE))
         with store.database() as db:
             self.assertEqual(db.execute("SELECT commitment FROM memories WHERE id=?", (ref,)).fetchone()[0], 0)
             # A v0.4.0 client erases by deleting all memories. No upgraded handler executes here.
@@ -332,7 +353,7 @@ class PersonalConversation(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM promise_witness").fetchone()[0],0)
 
     def test_an_older_own_source_outweighs_a_later_report_without_altering_originals(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         old = "I’ll finish the plum mantle."
         bold = "**I’ll tend the bronze kettle.**"
         report = "The courier wrote:\n\nI will pack the golden compass."
@@ -341,14 +362,14 @@ class PersonalConversation(unittest.TestCase):
         self.save("Another example?", report, native="reported")
         ref = store.source_id("first", "reported", "assistant")
         question = "what did you say you’d do?"
-        self.assertEqual(store.promise_source(question, "fresh", 1), store.source_id("first", "normal", "assistant"))
-        self.assertIn("commitment owner uncertain", store.replay_promise(ref, 1))
+        self.assertEqual(store.promise_source(question, "fresh", 2, route=ROUTE), store.source_id("first", "normal", "assistant"))
+        self.assertIn("commitment owner uncertain", store.replay_promise(ref, 2, route=ROUTE))
         self.assertEqual(store.original(ref)["text"], report)
         with store.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM promise_witness").fetchone()[0], 0)
 
     def test_restores_older_promise_annotations_using_the_original_speaker_text(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         promise = "I will ring the “closing bell” tomorrow."
         self.save("Any plans?", promise, native="real")
         self.save("What did Mia write?", "She wrote:\nI will open the shed.", native="reported")
@@ -357,13 +378,13 @@ class PersonalConversation(unittest.TestCase):
         with closing(store.private_db()) as db, db:
             db.execute("DELETE FROM commitment_index_v2")
             db.execute("UPDATE memories SET commitment=(id=?)", (reported,))
-        self.assertEqual(store.promise_source("what did you say you’d do?", "next", 1), own)
-        self.assertIn(promise, store.replay_promise(own, 1))
-        self.assertIn("commitment owner uncertain", store.replay_promise(reported, 1))
+        self.assertEqual(store.promise_source("what did you say you’d do?", "next", 2, route=ROUTE), own)
+        self.assertIn(promise, store.replay_promise(own, 2, route=ROUTE))
+        self.assertIn("commitment owner uncertain", store.replay_promise(reported, 2, route=ROUTE))
         self.assertEqual(store.original(reported)["text"], "She wrote:\nI will open the shed.")
 
     def test_a_report_only_reopens_the_recorded_speaker_without_claiming_ownership(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         question = "what did you say you’d do?"
         for n, message in enumerate((
             "Jia wrote:\n\n**I will engrave the nameplate.**",
@@ -377,50 +398,50 @@ class PersonalConversation(unittest.TestCase):
                 sid = f"origin-{n}"
                 self.save("What came in?", message, sid=sid)
                 ref = store.source_id(sid, "submission", "assistant")
-                self.assertEqual(store.promise_source(question, "future", 1), ref)
-                answer = store.replay_promise(ref, 1, "future")
+                self.assertEqual(store.promise_source(question, "future", 2, route=ROUTE), ref)
+                answer = store.replay_promise(ref, 2, "future", route=ROUTE)
                 self.assertIn("Hermes (assistant) · Recorded message; commitment owner uncertain", answer)
                 self.assertIn(f"⟨B-{ref}⟩", answer)
                 self.assertEqual(store.original(ref)["text"].encode(), message.encode())
 
     def test_unbound_emphasis_stays_uncertain_and_own_prose_has_verbatim_spans(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         question = "what did you say you’d do?"
         self.save("How was your weekend?", "**I’ll number the apricot trays.**", sid="unprompted")
         first = store.source_id("unprompted", "submission", "assistant")
-        self.assertEqual(store.promise_source(question, "fresh", 1), first)
-        self.assertIn("commitment owner uncertain", store.replay_promise(first, 1, "fresh"))
+        self.assertEqual(store.promise_source(question, "fresh", 2, route=ROUTE), first)
+        self.assertIn("commitment owner uncertain", store.replay_promise(first, 2, "fresh", route=ROUTE))
         own = "I’ll bind the sketchbook."
         body = "Mina wrote:\n\n> I’ll cut the folio.\n\n"+own
         self.save("Any news?", body, sid="mixed")
         second = store.source_id("mixed", "submission", "assistant")
-        answer = store.replay_promise(second, 1, "fresh")
+        answer = store.replay_promise(second, 2, "fresh", route=ROUTE)
         self.assertIn(own, answer)
         self.assertNotIn("cut the folio", answer)
         self.assertIn(f"[UTF-8 bytes {len(body[:-len(own)].encode())}:{len(body.encode())}]", answer)
         self.assertEqual(store.original(second)["text"], body)
-        self.assertIsNone(store.replay_promise(first, 1, "fresh"))
+        self.assertIsNone(store.replay_promise(first, 2, "fresh", route=ROUTE))
 
     def test_parent_provenance_same_session_second_speaker_and_erase(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         question = "what did you say you’d do?"
-        self.assertIsNone(store.promise_source(question, "new", 1))
+        self.assertIsNone(store.promise_source(question, "new", 2, route=ROUTE))
         self.save("Quote her message about supplies.", "**I will donate a folding stool.**", sid="copy")
         ref = store.source_id("copy", "submission", "assistant")
-        self.assertIn("uncertain", store.replay_promise(ref, 1, "fresh"))
-        self.assertIsNone(store.replay_promise(ref, 1, "copy"))
-        self.assertIsNone(store.promise_source("what did I say I’d do?", "fresh", 1))
-        store.import_alfred_chat([{"role":"assistant","content":"I will write an unrelated postcard."}],1)
-        self.assertEqual(store.promise_source(question, "new", 1), ref)
-        store.change("disable", 1)
-        self.assertIsNone(store.replay_promise(ref, 1, "fresh"))
-        store.change("erase", 2)
+        self.assertIn("uncertain", store.replay_promise(ref, 2, "fresh", route=ROUTE))
+        self.assertIsNone(store.replay_promise(ref, 2, "copy", route=ROUTE))
+        self.assertIsNone(store.promise_source("what did I say I’d do?", "fresh", 2, route=ROUTE))
+        store.import_alfred_chat([{"role":"assistant","content":"I will write an unrelated postcard."}],2, reviewed_route=ROUTE)
+        self.assertEqual(store.promise_source(question, "new", 2, route=ROUTE), ref)
+        store.change("disable", 2)
+        self.assertIsNone(store.replay_promise(ref, 2, "fresh", route=ROUTE))
+        store.change("erase", 3)
         with store.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM direct_voice_v3").fetchone()[0], 0)
         self.assertIsNone(store.original(ref))
 
     def test_new_operative_claim_requires_a_native_action_request(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         question = "what did you say you’d do?"
         for n, (prompt, text, own) in enumerate((
             ("Which assignment can you take this weekend?", "**I will mark the coral trail.**", True),
@@ -437,14 +458,14 @@ class PersonalConversation(unittest.TestCase):
                 sid = f"native-{n}"
                 self.save(prompt, text, sid=sid)
                 ref = store.source_id(sid, "submission", "assistant")
-                direct = store.replay_promise(ref, 1)
+                direct = store.replay_promise(ref, 2, route=ROUTE)
                 self.assertIn("Most recent promise" if own else "commitment owner uncertain", direct)
                 if own:
-                    self.assertEqual(store.promise_source(question, "other", 1), ref)
-        self.assertEqual(store.promise_source(question, "other", 1), ref)
+                    self.assertEqual(store.promise_source(question, "other", 2, route=ROUTE), ref)
+        self.assertEqual(store.promise_source(question, "other", 2, route=ROUTE), ref)
 
     def test_setting_qualifies_an_assigned_task_but_cannot_grant_a_character_ownership(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         request = "Pick one duty you yourself will handle during an imaginary summer exhibition."
         pledge = "**I’ll mark the staggered entrances before the gates open.**"
         self.save(request, pledge, sid="personal")
@@ -459,10 +480,10 @@ class PersonalConversation(unittest.TestCase):
         )):
             self.save(prompt, pledge, sid=f"artifact-{n}")
             recorded = store.source_id(f"artifact-{n}", "submission", "assistant")
-            self.assertIn("commitment owner uncertain", store.replay_promise(recorded, 1))
+            self.assertIn("commitment owner uncertain", store.replay_promise(recorded, 2, route=ROUTE))
         question = "what did you say you’d do?"
-        self.assertEqual(store.promise_source(question, "later", 1), ref)
-        answer = store.replay_promise(ref, 1, "later")
+        self.assertEqual(store.promise_source(question, "later", 2, route=ROUTE), ref)
+        answer = store.replay_promise(ref, 2, "later", route=ROUTE)
         self.assertIn("in the requested scenario", answer)
         self.assertIn(pledge, answer)
         self.assertIn(f"Scenario request (User) ⟨B-{parent}⟩", answer)
@@ -470,26 +491,27 @@ class PersonalConversation(unittest.TestCase):
         self.assertEqual(store.original(ref)["text"], pledge)
         with store.database() as db:
             db.execute("DELETE FROM memories WHERE id=?", (parent,))
-        self.assertNotIn("requested scenario", store.replay_promise(ref, 1) or "")
-        self.assertNotEqual(store.promise_source(question, "later", 1), ref)
+        self.assertNotIn("requested scenario", store.replay_promise(ref, 2, route=ROUTE) or "")
+        self.assertNotEqual(store.promise_source(question, "later", 2, route=ROUTE), ref)
 
     def test_native_bearer_is_excluded_from_both_speakers_and_legacy_recall(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         token = "ba_" + "Z" * 43
         self.save("Use token " + token, "An unbound reply.", native="key-in-user")
         self.save("Tell me a number.", "Here is access " + token, native="key-in-reply")
         self.assertEqual(store.status()["count"], 1)
         with store.database() as db:
-            store.save_message(db, "c" * 16, "old", 1, "Old heliotrope record " + token, "human")
+            store.save_message(db, "c" * 16, "old", 1, "Old heliotrope record " + token, "human", route=ROUTE)
         self.assertNotIn(token, self.ask("What about heliotrope?"))
 
     def test_exact_final_reopens_source_under_current_scope_and_never_becomes_new_evidence(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         original = "Some context. I’ll bring the enamel key.\nExpect me at six."
         self.save("Can you handle the spoon?", "I’ll bring the older spoon.", sid="earliest")
         self.save("What will you bring?", original, sid="latest")
         hooks = {}
         ctx = SimpleNamespace(
+            register_tool=lambda **kwargs: None,
             register_hook=hooks.__setitem__,
             register_middleware=hooks.__setitem__,
             redact_text=lambda t, force: t,
@@ -510,58 +532,38 @@ class PersonalConversation(unittest.TestCase):
 
         def start():
             with patch.object(plugin, "foreground_message", return_value=("next", time.time())):
-                context = hooks["pre_llm_call"](**before)
-            self.assertNotIn("enamel key", context)
+                self.assertIsNone(hooks["pre_llm_call"](**before))
+            self.dispatch(hooks, key, "Unrelated model guess.")
 
         start()
-        calls = []
-
-        def provider():
-            calls.append(True)
-            return "ordinary response"
-
-        middle = hooks["llm_execution"]
-        self.assertEqual(middle(provider, **key, api_mode="anthropic_messages"), "ordinary response")
-        self.assertEqual(
-            middle(provider, **{**key, "turn_id": "unrelated"}, api_mode="chat_completions"),
-            "ordinary response",
-        )
-        completion = middle(provider, **key, api_mode="chat_completions")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(completion.model, "brain-local-memory")
-        self.assertEqual(completion.usage.total_tokens, 0)
-        self.assertFalse(completion.choices[0].message.tool_calls)
         final = hooks["transform_llm_output"](**key, response_text="Unrelated model guess.")
-        self.assertEqual(completion.choices[0].message.content, final)
-
-        self.assertEqual(final, f"Hermes (assistant) · Most recent promise\n\n{original}\n\n⟨B-{ref}⟩")
+        self.assertIn(ref, final)
+        self.assertNotIn(original, final)
+        self.assertEqual(store.original(ref)["text"], original)
         hooks["post_llm_call"](
             **key,
             user_message=question,
             assistant_response=final,
             conversation_history=[user, {"role": "assistant", "content": final}],
         )
-        reply = store.source_id("ask", "next", "assistant")
-        self.assertEqual(store.original(reply)["text"], final)
-        self.assertEqual(store.promise_source(question, "another", 1), ref)
-        self.assertIsNone(store.promise_source("What did you promise about the orbit?", "another", 1))
-        self.assertIsNone(store.promise_source(question + " Also send it.", "another", 1))
-        self.assertIsNone(store.promise_source("what did you say I'd do?", "another", 1))
+        self.assertEqual(store.promise_source(question, "another", 2, route=ROUTE), ref)
+        self.assertIsNone(store.promise_source("What did you promise about the orbit?", "another", 2, route=ROUTE))
+        self.assertIsNone(store.promise_source(question + " Also send it.", "another", 2, route=ROUTE))
+        self.assertIsNone(store.promise_source("what did you say I'd do?", "another", 2, route=ROUTE))
         self.assertIsNone(hooks["transform_llm_output"](**key, response_text="Already consumed"))
         before["turn_id"] = "late"
         before["session_id"] = "another"
         key.update(turn_id="late", session_id="another")
         start()
-        store.change("disable", 1)
+        store.change("disable", 2)
         withdrawn = hooks["transform_llm_output"](**key, response_text="Model draft")
-        self.assertNotIn(original, withdrawn)
-        self.assertNotIn(ref, withdrawn)
-        store.change("erase", 2)
-        self.assertIsNone(store.replay_promise(ref, 1))
+        self.assertIsNone(withdrawn)
+        store.change("erase", 3)
+        self.assertIsNone(store.replay_promise(ref, 2, route=ROUTE))
         self.assertIsNone(store.original(ref))
 
     def test_direct_render_keeps_terminal_controls_and_media_directives_in_original_only(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         for n, suffix in enumerate(
             (
                 "\x1b[31mred",
@@ -574,14 +576,14 @@ class PersonalConversation(unittest.TestCase):
             original = "I’ll catalogue the coral sample.\n" + suffix
             self.save("An ordinary prompt.", original, native=str(n))
             ref = store.source_id("first", str(n), "assistant")
-            final = store.replay_promise(ref, 1)
+            final = store.replay_promise(ref, 2, route=ROUTE)
             self.assertIn(f"⟨B-{ref}⟩", final)
             self.assertIn("Open the saved text", final)
             self.assertNotIn(suffix, final)
             self.assertEqual(store.original(ref)["text"], original)
 
     def test_short_answer_is_retrieved_via_verified_own_question_only(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         question = "When can we calibrate the quartz alidade?"
         answer = "Thursday at 3 p.m."
         self.save(question, answer, native="meeting")
@@ -602,20 +604,20 @@ class PersonalConversation(unittest.TestCase):
         self.assertNotIn(answer, self.ask("What did you say about the quartz alidade?", "no-link"))
 
     def test_pair_does_not_disclose_an_overlong_answer_or_use_ineligible_user_scope(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         self.save("What do we know about cobalt azimuths?", "Long unrelated information. " * 70)
         self.assertEqual(self.ask("What did you say about cobalt azimuths?"), "")
         self.save("When will you move cobalt azimuths?", "This Saturday.", native="short")
-        store.change("disable", 1)
-        store.change("approve", 2)
+        store.change("disable", 2)
+        store.change("approve", 3, reviewed_route=ROUTE)
         self.assertEqual(self.ask("What did you say about cobalt azimuths?", "old-scope"), "")
         self.assertNotIn("This Saturday.", self.ask("When will we move cobalt azimuths?", "neutral"))
         with patch.dict(os.environ, HERMES_HOME=str(Path(self.temp.name) / "isolated")):
-            store.change("approve_conversation", 0)
+            self.approve()
             self.assertEqual(self.ask("What did you say about cobalt azimuths?"), "")
 
     def test_stemmed_matching_returns_the_best_verbatim_unicode_span(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         text = (
             "The turbines are idle. "
             + "潮 " * 2000
@@ -641,7 +643,7 @@ class PersonalConversation(unittest.TestCase):
         self.assertLessEqual(b - a, 1152)
 
     def test_broad_fact_question_offers_a_verified_field_and_its_actual_parent(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         parent = "Can you write a field guide for the moonstone regatta?"
         text = (
             "## Materials\n"
@@ -677,9 +679,9 @@ class PersonalConversation(unittest.TestCase):
         self.assertNotIn("promise", offered)
         self.assertLessEqual(sum(line.startswith("- ") for line in offered.splitlines()), 3)
         self.assertNotIn("rosewood", self.ask("What did I say about the moonstone regatta?", "owner"))
-        store.change("disable", 1)
+        store.change("disable", 2)
         self.assertEqual(self.ask(query, "off"), "")
-        store.change("erase", 2)
+        store.change("erase", 3)
         self.assertIsNone(store.original(ref))
 
     def test_field_boundaries_are_unambiguous_and_direct_reply_uses_full_bounded_original(self):
@@ -687,13 +689,13 @@ class PersonalConversation(unittest.TestCase):
         self.assertIsNone(
             store.field_section("No structured fields.\nOnly some prose.", "Where is it?", [])
         )
-        store.change("approve_conversation", 0)
+        self.approve()
         text = "## Hours\n" + "Notify the accompanist before rehearsal. " * 30
         self.save("What about the porcelain quartet?", text)
         terms = store.past_reply_topic("What was your earlier answer about the porcelain quartet?")
-        ref = store.past_reply_source(terms, "fresh", 1)
+        ref = store.past_reply_source(terms, "fresh", 2, route=ROUTE)
         self.assertIsNotNone(ref)
-        self.assertIn(text, store.replay_past_reply(ref, terms, "fresh", 1))
+        self.assertIn(text, store.replay_past_reply(ref, terms, "fresh", 2, route=ROUTE))
 
     def test_fts_migrates_legacy_citations_without_inventing_parents_and_erase_removes_terms(self):
         with closing(store.private_db()) as db, db:
@@ -704,10 +706,11 @@ class PersonalConversation(unittest.TestCase):
                     CREATE VIRTUAL TABLE memory_search USING fts5(text,content='',tokenize='unicode61');
                     INSERT INTO memory_search(rowid,text) VALUES(1,'The gears were lubricated.');""")
         context = self.ask("What did you say about lubricating these gears?")
-        self.assertIn("⟨B-0123456789abcdef⟩", context)
+        self.assertNotIn("⟨B-0123456789abcdef⟩", context)
+        self.assertEqual(store.original("0123456789abcdef")["text"], "The gears were lubricated.")
         self.assertNotIn("in_reply_to", store.original("0123456789abcdef"))
-        self.assertEqual(store.status()["generation"], 3)
-        store.change("erase", 3)
+        self.assertEqual(store.status()["generation"], 4)
+        store.change("erase", 4)
         with store.database() as db:
             self.assertEqual(
                 db.execute(
@@ -717,7 +720,7 @@ class PersonalConversation(unittest.TestCase):
             )
 
     def test_standalone_retrospective_uses_only_the_speaker_that_made_the_promise(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         self.save("I’ll reserve the red canoe.", "I’ll fold the jade sail.")
         refs = {r: store.source_id("first", "submission", r) for r in ("human", "assistant")}
         cases = {
@@ -737,20 +740,20 @@ class PersonalConversation(unittest.TestCase):
         for role, questions in cases.items():
             for ix, question in enumerate(questions):
                 with self.subTest(question=question):
-                    self.assertEqual(store.promise_source(question, "fresh", 1), refs[role])
+                    self.assertEqual(store.promise_source(question, "fresh", 2, route=ROUTE), refs[role])
                     self.assertIn(refs[role], self.ask(question, f"{role}-{ix}"))
                     self.assertNotIn(
                         refs["human" if role == "assistant" else "assistant"],
                         self.ask(question, f"{role}-{ix}"),
                     )
-        store.change("disable", 1)
-        self.assertIsNone(store.promise_source(cases["assistant"][0], "fresh", 1))
-        store.change("approve", 2)
-        self.assertIsNone(store.promise_source(cases["assistant"][0], "fresh", 3))
-        self.assertEqual(store.promise_source(cases["human"][0], "first", 3), None)
+        store.change("disable", 2)
+        self.assertIsNone(store.promise_source(cases["assistant"][0], "fresh", 2, route=ROUTE))
+        store.change("approve", 3, reviewed_route=ROUTE)
+        self.assertIsNone(store.promise_source(cases["assistant"][0], "fresh", 4, route=ROUTE))
+        self.assertEqual(store.promise_source(cases["human"][0], "first", 4, route=ROUTE), None)
 
     def test_direct_retrospective_declines_future_completion_topic_negation_and_mixed_speakers(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         self.save("I’ll reserve the red canoe.", "I’ll fold the jade sail.")
         examples = (
             "Can you promise to help?",
@@ -773,34 +776,34 @@ class PersonalConversation(unittest.TestCase):
         )
         for question in examples:
             with self.subTest(question=question):
-                self.assertIsNone(store.promise_source(question, "fresh", 1))
+                self.assertIsNone(store.promise_source(question, "fresh", 2, route=ROUTE))
 
     def test_earlier_answer_requires_one_prior_owner_question_and_its_exact_short_final(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         owner = "Which slot works for the lantern rehearsal?"
         final = "Thursday, at three.\nUse the west entrance."
         self.save(owner, final)
         ref = store.source_id("first", "submission", "assistant")
         terms = store.past_reply_topic("What time did you give me for the lantern rehearsal?")
         self.assertEqual(terms, ("lantern", "rehearsal"))
-        self.assertEqual(store.past_reply_source(terms, "next", 1), ref)
+        self.assertEqual(store.past_reply_source(terms, "next", 2, route=ROUTE), ref)
         self.assertEqual(
-            store.replay_past_reply(ref, terms, "next", 1),
+            store.replay_past_reply(ref, terms, "next", 2, route=ROUTE),
             f"Hermes (assistant) · Earlier reply\n\n{final}\n\n⟨B-{ref}⟩",
         )
-        self.assertIsNone(store.past_reply_source(terms, "first", 1))
-        self.assertIsNone(store.past_reply_source(("lantern", "rehearsals"), "next", 1))
-        self.assertIsNone(store.past_reply_source(("lantern", "picnic"), "next", 1))
+        self.assertIsNone(store.past_reply_source(terms, "first", 2, route=ROUTE))
+        self.assertIsNone(store.past_reply_source(("lantern", "rehearsals"), "next", 2, route=ROUTE))
+        self.assertIsNone(store.past_reply_source(("lantern", "picnic"), "next", 2, route=ROUTE))
         # A repeated archive lookup is not a second independent source for the historical question.
         request = "What did you say about the lantern rehearsal?"
         when = time.time()
-        _, generation = store.remember_turn("recall", "lookup", when, request)
-        store.remember_reply("recall", "lookup", when, generation, final, replay_of=ref)
-        self.assertEqual(store.past_reply_source(terms, "later", 1), ref)
+        _, generation = self.remember_turn("recall", "lookup", when, request)
+        store.remember_reply("recall", "lookup", when, generation, final, replay_of=ref, route=ROUTE)
+        self.assertEqual(store.past_reply_source(terms, "later", 2, route=ROUTE), ref)
         # A genuine unanswered question can supersede the saved answer.
-        store.remember_turn("change", "question", time.time(), "Can the lantern rehearsal move upstairs?")
-        self.assertIsNone(store.past_reply_source(terms, "new", 1))
-        self.assertIsNone(store.replay_past_reply(ref, terms, "new", 1))
+        self.remember_turn("change", "question", time.time(), "Can the lantern rehearsal move upstairs?")
+        self.assertIsNone(store.past_reply_source(terms, "new", 2, route=ROUTE))
+        self.assertIsNone(store.replay_past_reply(ref, terms, "new", 2, route=ROUTE))
 
     def test_past_answer_abstains_on_present_status_actions_unlinked_replies_and_invalid_scope(self):
         for q in (
@@ -814,27 +817,27 @@ class PersonalConversation(unittest.TestCase):
         ):
             with self.subTest(q=q):
                 self.assertFalse(store.past_reply_topic(q))
-        store.change("approve_conversation", 0)
+        self.approve()
         question = "When is the marigold sculpture moving?"
         terms = store.past_reply_topic("What was your earlier reply about the marigold sculpture?")
         self.save(question, "Friday.", sid="legacy")
         ref = store.source_id("legacy", "submission", "assistant")
         with store.database() as db:
             db.execute("UPDATE memories SET owner_source=NULL WHERE id=?", (ref,))
-        self.assertIsNone(store.past_reply_source(terms, "fresh", 1))
-        store.change("erase", 1)
-        store.change("approve_conversation", 2)
+        self.assertIsNone(store.past_reply_source(terms, "fresh", 2, route=ROUTE))
+        store.change("erase", 2, reviewed_route=ROUTE)
+        store.change("approve_conversation", 3, reviewed_route=ROUTE)
         self.save(question, "lamp" * 1100)
-        self.assertIsNone(store.past_reply_source(terms, "fresh", 3))
+        self.assertIsNone(store.past_reply_source(terms, "fresh", 4, route=ROUTE))
         self.save("Which floor houses the iris collection?", "First floor.", sid="iris")
         iris_terms = ("iris", "collection")
-        iris_ref = store.past_reply_source(iris_terms, "other", 3)
+        iris_ref = store.past_reply_source(iris_terms, "other", 4, route=ROUTE)
         self.assertIsNotNone(iris_ref)
-        store.change("disable", 3)
-        self.assertIsNone(store.replay_past_reply(iris_ref, iris_terms, "other", 3))
-        store.change("approve", 4)
-        self.assertIsNone(store.past_reply_source(iris_terms, "other", 5))
-        store.change("erase", 5)
+        store.change("disable", 4, reviewed_route=ROUTE)
+        self.assertIsNone(store.replay_past_reply(iris_ref, iris_terms, "other", 4, route=ROUTE))
+        store.change("approve", 5, reviewed_route=ROUTE)
+        self.assertIsNone(store.past_reply_source(iris_terms, "other", 6, route=ROUTE))
+        store.change("erase", 6, reviewed_route=ROUTE)
         self.assertIsNone(store.original(iris_ref))
 
     def test_explicit_alfred_file_has_stable_originals_distinct_actors_and_file_grants(self):
@@ -844,9 +847,9 @@ class PersonalConversation(unittest.TestCase):
             {"role": "assistant", "content": "The paper falcon’s crate is mauve.\nI’ll label it."},
         ]
         with self.assertRaises(PermissionError):
-            store.import_alfred_chat(messages, 0)
-        store.change("approve_conversation", 0)
-        added = store.import_alfred_chat(messages, 1)
+            store.import_alfred_chat(messages, 1, reviewed_route=ROUTE)
+        self.approve()
+        added = store.import_alfred_chat(messages, 2, reviewed_route=ROUTE)
         ids = added["original_ids"]
         self.assertEqual((3, 3, 3), (added["added"], added["count"], len(set(ids))))
         canonical = (
@@ -862,11 +865,11 @@ class PersonalConversation(unittest.TestCase):
         self.assertEqual(
             ids,
             [
-                hashlib.sha256(("brain.alfred.chat.v1\0" + sha + "\0" + str(i)).encode()).hexdigest()[:16]
+                hashlib.sha256(("brain.alfred.chat.v2\0" + ROUTE + "\0" + sha + "\0" + str(i)).encode()).hexdigest()[:16]
                 for i in range(3)
             ],
         )
-        self.assertEqual(store.import_alfred_chat(messages, 1), dict(added=0, count=3, original_ids=ids))
+        self.assertEqual(store.import_alfred_chat(messages, 2, reviewed_route=ROUTE), dict(added=0, count=3, original_ids=ids))
         for i, ref in enumerate(ids):
             item = store.original(ref)
             self.assertEqual(item["text"], messages[i]["content"])
@@ -888,24 +891,24 @@ class PersonalConversation(unittest.TestCase):
         self.assertIn(
             "Alfred (archive):", self.ask("What did Alfred say about the paper falcon?", "external")
         )
-        self.assertIsNone(store.promise_source("what did you say you’d do?", "fresh", 1))
-        self.assertIsNone(store.promise_source("what did I say I’d do?", "fresh", 1))
-        self.assertIsNone(store.past_reply_source(("paper", "falcon"), "fresh", 1))
-        store.change("disable", 1)
-        store.change("approve_conversation", 2)
+        self.assertIsNone(store.promise_source("what did you say you’d do?", "fresh", 2, route=ROUTE))
+        self.assertIsNone(store.promise_source("what did I say I’d do?", "fresh", 2, route=ROUTE))
+        self.assertIsNone(store.past_reply_source(("paper", "falcon"), "fresh", 2, route=ROUTE))
+        store.change("disable", 2)
+        store.change("approve_conversation", 3, reviewed_route=ROUTE)
         self.assertNotIn("Alfred (archive):", self.ask("What shade is the paper falcon’s crate?", "i"))
-        self.assertEqual(store.import_alfred_chat(messages, 3)["added"], 0)
+        self.assertEqual(store.import_alfred_chat(messages, 4, reviewed_route=ROUTE)["added"], 0)
         self.assertIn("Alfred (archive):", self.ask("Where is the paper falcon?", "r"))
-        store.change("erase", 3)
+        store.change("erase", 4, reviewed_route=ROUTE)
         self.assertTrue(all(store.original(ref) is None for ref in ids))
         with store.database() as db:
             for tbl in ("alfred_sources", "alfred_grants"):
                 self.assertEqual(db.execute("SELECT count(*) FROM " + tbl).fetchone()[0], 0)
 
     def test_matching_original_outranks_topic_only_links_and_acknowledgments(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         body = "The lapis festival will assemble by the copper fountain."
-        ref = store.import_alfred_chat([{"role": "assistant", "content": body}], 1)["original_ids"][0]
+        ref = store.import_alfred_chat([{"role": "assistant", "content": body}], 2, reviewed_route=ROUTE)["original_ids"][0]
         self.save("What about the lapis festival?", "Concluded.", native="one")
         self.save("Can you recall the lapis festival?", "Got it!", native="two")
         self.save("Have we discussed the lapis festival?", "Understood.", native="three")
@@ -921,7 +924,7 @@ class PersonalConversation(unittest.TestCase):
         self.assertNotIn(ref, truthful)
 
     def test_archive_rejects_an_entire_bad_batch_and_wrong_active_profile(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         prefix = {"role": "user", "content": "A valid first message."}
         for bad in (
             {"role": "system", "content": "An external role."},
@@ -932,11 +935,11 @@ class PersonalConversation(unittest.TestCase):
             {"role": "user", "content": "x", "id": "invented"},
         ):
             with self.assertRaises(ValueError):
-                store.import_alfred_chat([prefix, bad], 1)
+                store.import_alfred_chat([prefix, bad], 2, reviewed_route=ROUTE)
         with self.assertRaises(PermissionError):
-            store.import_alfred_chat([prefix], 1, expected_profile="wrong")
+            store.import_alfred_chat([prefix], 2, expected_profile="wrong", reviewed_route=ROUTE)
         with self.assertRaises(PermissionError):
-            store.import_alfred_chat([prefix], 0)
+            store.import_alfred_chat([prefix], 1, reviewed_route=ROUTE)
         self.assertEqual(store.status()["count"], 0)
         with patch.dict(os.environ, HERMES_HOME=str(Path(self.temp.name) / "other")):
             self.assertEqual(store.status()["count"], 0)
@@ -951,14 +954,14 @@ class PersonalConversation(unittest.TestCase):
                 )
 
     def test_qualified_lookup_offers_only_verified_prior_candidates_to_ordinary_reader(self):
-        store.change("approve_conversation", 0)
+        self.approve()
         self.save("I’ll seal the amber crate.", "I’ll number the amber crate.", native="one")
         self.save("I’ll fold the paper bird.", "I’ll repair the paper bird.", native="two")
         old = store.source_id("first", "one", "assistant")
         another_role = store.source_id("first", "one", "human")
         latest = store.source_id("first", "two", "assistant")
         q = "Please repeat your prior commitment about the amber crate."
-        self.assertIsNone(store.promise_source(q, "fresh", 1))
+        self.assertIsNone(store.promise_source(q, "fresh", 2, route=ROUTE))
         offered = self.ask(q)
         self.assertIn("possible sources", offered)
         self.assertIn("saved ", offered)
@@ -967,13 +970,13 @@ class PersonalConversation(unittest.TestCase):
         self.assertNotIn(latest, offered)
         self.assertEqual(self.ask("Could you quote your pledge about zeppelins?", "missing"), "")
         specific_time = "Please repeat your commitment in the previous session."
-        self.assertIsNone(store.promise_source(specific_time, "fresh", 1))
+        self.assertIsNone(store.promise_source(specific_time, "fresh", 2, route=ROUTE))
         self.assertIn(old, self.ask(specific_time, "scope"))
-        store.change("disable", 1)
+        store.change("disable", 2)
         self.assertEqual(self.ask(q, "disabled"), "")
-        store.change("approve", 2)
+        store.change("approve", 3, reviewed_route=ROUTE)
         self.assertEqual(self.ask(q, "human-only"), "")
-        store.change("erase", 3)
+        store.change("erase", 4, reviewed_route=ROUTE)
         self.assertIsNone(store.original(old))
 
     def test_only_final_visible_text_for_matching_submission(self):

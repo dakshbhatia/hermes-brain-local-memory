@@ -1,0 +1,184 @@
+"""Recipient-bound storage and migration checks with fictional data."""
+import importlib.util
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("route_storage_test", ROOT / "storage.py")
+store = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(store)
+A = "fixture at https://primary.example/v1"
+B = "fixture at https://second.example/v1"
+QUESTION = "What did you say you’d do?"
+
+
+class RouteStorage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, HERMES_HOME=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def approve(self, route):
+        state = store.observe_route(route)
+        return store.change("approve_conversation", state["generation"], reviewed_route=route)["generation"]
+
+    def save(self, session, owner, answer, route, generation):
+        stamp = time.time()
+        _, saved = store.remember_turn(session, "turn", stamp, owner, route=route, expected_generation=generation)
+        self.assertEqual(saved, generation)
+        store.remember_reply(session, "turn", stamp, saved, answer, route=route)
+        return store.source_id(session, "turn", "assistant")
+
+    def test_review_matches_current_observation_and_never_auto_resumes(self):
+        initial = store.status()
+        with self.assertRaises(ValueError):
+            store.change("approve_conversation", initial["generation"], reviewed_route=A)
+        gen = self.approve(A)
+        self.assertEqual(store.observe_route(A)["generation"], gen)
+        paused = store.observe_route(B)
+        self.assertFalse(paused["enabled"])
+        self.assertEqual(paused["approved_route"], A)
+        with self.assertRaises(ValueError):
+            store.change("approve_conversation", gen, reviewed_route=A)
+        with self.assertRaises(ValueError):
+            store.change("approve_conversation", paused["generation"], reviewed_route=A)
+        back = store.observe_route(A)
+        self.assertFalse(back["enabled"])
+        with self.assertRaises(ValueError):
+            store.change("approve_conversation", paused["generation"], reviewed_route=A)
+        self.approve(A)
+        unknown = store.observe_route(None)
+        self.assertIsNone(unknown["observed_route"])
+        self.assertFalse(unknown["enabled"])
+
+    def test_both_read_paths_parent_and_stale_final(self):
+        gen = self.approve(A)
+        first = self.save("first", "Which varnish do we need?", "I will deliver the mulberry varnish.", A, gen)
+        self.assertIn(first, store.replay_promise(first,gen,"next",route=A))
+        self.assertEqual(store.past_reply_source(("varnish","need"),"next",gen,route=A), first)
+        baseline = store.status()["count"]
+        self.assertIn(first, store.source_refs("next","lookup",time.time(),"mulberry varnish",route=A,expected_generation=gen))
+        self.assertEqual(store.status()["count"], baseline)
+        stamp = time.time()
+        store.remember_turn("late","p",stamp,"Another question",route=A,expected_generation=gen)
+        new = self.approve(B)
+        for route, generation in ((None,new),(A,gen),(B,gen)):
+            self.assertEqual(store.remember_turn("late","skip",stamp,"Unsent words",route=route,expected_generation=generation),("",None))
+        store.remember_reply("late","p",stamp,gen,"A late answer.",route=A)
+        store.remember_reply("late","p",stamp,new,"A relabelled answer.",route=B)
+        self.assertIsNone(store.original(store.source_id("late","p","assistant")))
+        self.assertEqual(store.source_refs("next","lookup",time.time(),"mulberry varnish",route=B,expected_generation=new),())
+        self.assertIsNone(store.promise_source(QUESTION,"next",new,route=B))
+        self.assertIsNone(store.replay_promise(first,new,"next",route=B))
+        self.assertIsNone(store.past_reply_source(("varnish","need"),"next",new,route=B))
+        self.assertIsNone(store.replay_past_reply(first,("varnish","need"),"next",new,route=B))
+        second = self.save("second","What will you do?", "I will polish the alder drum.",B,new)
+        self.assertEqual(store.promise_source(QUESTION,"next",new,route=B),second)
+        restored=self.approve(A)
+        self.assertEqual(store.promise_source(QUESTION,"next",restored,route=A),first)
+        self.assertIsNone(store.replay_promise(second,restored,"next",route=A))
+        self.assertEqual({x["id"] for x in store.recent()},{x["id"] for x in store.export_originals()})
+        store.change("erase",restored)
+        self.assertFalse(store.recent() or store.export_originals() or store.original(first))
+
+    def test_import_requires_review_and_separate_original_per_route(self):
+        data=[{"role":"assistant","content":"The paper lantern is spotted lemon."}]
+        gen=self.approve(A)
+        with self.assertRaises(PermissionError):
+            store.import_alfred_chat(data,gen,reviewed_route=B)
+        first=store.import_alfred_chat(data,gen,reviewed_route=A)["original_ids"][0]
+        self.assertIn(first,store.source_refs("q","n",time.time(),"spotted lantern",route=A,expected_generation=gen))
+        new=self.approve(B)
+        self.assertEqual(store.source_refs("q","n",time.time(),"spotted lantern",route=B,expected_generation=new),())
+        second=store.import_alfred_chat(data,new,reviewed_route=B)["original_ids"][0]
+        self.assertNotEqual(first,second)
+        self.assertEqual(store.import_alfred_chat(data,new,reviewed_route=B)["added"],0)
+        self.assertEqual(store.source_refs("q","n",time.time(),"spotted lantern",route=B,expected_generation=new),(second,))
+        self.assertEqual(store.original(first)["archive_sha256"],store.original(second)["archive_sha256"])
+
+    def test_legacy_approval_and_source_are_owner_only_even_after_fresh_approval(self):
+        db=store.private_db()
+        with db:
+            db.execute("CREATE TABLE consent(id INTEGER PRIMARY KEY,enabled INTEGER,generation INTEGER,since REAL,assistant_since REAL)")
+            db.execute("INSERT INTO consent VALUES(1,1,7,0,0)")
+            db.execute("CREATE TABLE memories(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,captured_at REAL NOT NULL,text TEXT NOT NULL)")
+            db.execute("INSERT INTO memories VALUES('1234567890abcdef','legacy',1,'The cobalt basket belongs upstairs.')")
+        db.close()
+        self.assertFalse(store.status()["enabled"])
+        self.assertGreater(store.status()["generation"],7)
+        gen=self.approve(A)
+        self.assertEqual(store.source_refs("q","n",time.time(),"cobalt basket",route=A,expected_generation=gen),())
+        self.assertIsNotNone(store.original("1234567890abcdef"))
+        self.assertEqual(len(store.export_originals()),1)
+
+
+    def test_config_edit_invalidates_review_without_another_dispatch(self):
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        target = config.with_name("actual.yaml")
+        target.write_text("fictional: old")
+        config.symlink_to(target)
+        gen = self.approve(A)
+        ref = self.save("first", "Which varnish do we need?", "I will prepare elder varnish.", A, gen)
+        replace = config.with_name("new.yaml")
+        replace.write_text("fictional: new")
+        replace.replace(target)
+        with self.assertRaises(ValueError):
+            store.change("approve_conversation", gen, reviewed_route=A)
+        self.assertIsNone(store.replay_promise(ref, gen, "other", route=A))
+        state = store.status()
+        self.assertFalse(state["enabled"])
+        self.assertIsNone(state["observed_route"])
+        self.assertGreater(state["generation"], gen)
+        self.assertEqual(store.original(ref)["text"], "I will prepare elder varnish.")
+        self.assertTrue(store.observe_route(A)["observed_route"])
+        self.assertFalse(store.status()["enabled"])
+        config.unlink()
+        self.assertIsNone(store.status()["observed_route"])
+
+
+    def test_concurrent_reviews_consume_one_generation(self):
+        generation = store.observe_route(A)["generation"]
+        def review():
+            try:
+                return store.change("approve_conversation", generation, reviewed_route=A)["enabled"]
+            except ValueError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: review(), range(2)))
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(store.status()["generation"], generation+1)
+
+    def test_foreign_witness_cannot_attach_to_a_route_local_reply(self):
+        gen = self.approve(A)
+        text = "I will label the quartz tray."
+        self.save("first", text, "Done.", A, gen)
+        ref = store.source_id("first", "turn", "human")
+        fresh = self.approve(B)
+        now = time.time()
+        store.remember_turn("other", "echo", now, "What is next?", route=B, expected_generation=fresh)
+        store.remember_reply("other", "echo", now, fresh, text, route=B,
+                             offered=(store.OfferedRange(ref,0,len(text.encode())),))
+        other = store.source_id("other", "echo", "assistant")
+        with store.database() as db:
+            self.assertFalse(store.copy_receipts(db, other))
+        again = time.time()
+        store.remember_turn("other", "replay", again, "Say that again.", route=B, expected_generation=fresh)
+        store.remember_reply("other", "replay", again, fresh, text, replay_of=ref, route=B)
+        self.assertIsNone(store.original(store.source_id("other","replay","assistant")))
+
+    def test_known_identical_turn_cannot_move_between_recipients(self):
+        gen = self.approve(A)
+        now = time.time()
+        store.remember_turn("s", "n", now, "Blush poppies", route=A, expected_generation=gen)
+        fresh = self.approve(B)
+        _, allowed = store.remember_turn("s", "n", time.time(), "Blush poppies", route=B, expected_generation=fresh)
+        self.assertIsNone(allowed)
+        self.assertFalse(store.source_refs("next", "id", time.time(), "blush poppies", route=B, expected_generation=fresh))

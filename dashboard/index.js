@@ -40,15 +40,21 @@
     React.useEffect(() => {
       const update = () => refresh().catch(() => setNotice("Hermes could not open local memory."));
       update();
+      const query = new URLSearchParams(window.location.search);
+      const selected = query.get("original");
+      const scope = query.get("scope");
+      if (!compact && /^[a-f0-9]{16}$/.test(selected || "") && /^[a-f0-9]{64}$/.test(scope || "")) {
+        open(selected, scope);
+      }
       window.addEventListener("brain-local-memory-updated", update);
       return () => window.removeEventListener("brain-local-memory-updated", update);
     }, []);
-    async function act(action) {
+    async function act(action, decision = state) {
       if (busy) return;
       setBusy(true);
       try {
         const next = await fetchJSON(api + "/control/" + action, {
-          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({generation:state.generation})
+          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({generation:decision.generation, profile:decision.profile, reviewed_route:decision.observed_route})
         });
         setState(next); setReview(""); setSource(null); setNotice("");
         window.dispatchEvent(new Event("brain-local-memory-updated"));
@@ -60,7 +66,7 @@
       const file = input.files && input.files[0];
       input.value = "";
       if (!file || !state.include_replies) return;
-      const {profile,generation} = state;
+      const {profile,generation,observed_route:reviewed_route} = state;
       try {
         if (file.size > 2*1024*1024) throw new Error();
         const bytes = await file.arrayBuffer();
@@ -68,7 +74,7 @@
         if (!Array.isArray(messages) || messages.length === 0 || messages.length > 2000 ||
             messages.some(m => !m || Object.keys(m).sort().join(",") !== "content,role" ||
               !["user","assistant"].includes(m.role) || typeof m.content !== "string" || !m.content.trim())) throw new Error();
-        setArchive({profile,generation,messages,file:file.name,owners:messages.filter(m=>m.role==="user").length});
+        setArchive({profile,generation,reviewed_route,messages,file:file.name,owners:messages.filter(m=>m.role==="user").length});
         setNotice("");
       } catch { setArchive(null); setNotice("Choose one UTF-8 Alfred chat JSON file of up to 2 MiB with 1–2,000 messages."); }
     }
@@ -76,20 +82,38 @@
       if (busy || !archive) return;
       setBusy(true);
       try {
-        const {profile,generation,messages} = archive;
+        const {profile,generation,reviewed_route,messages} = archive;
         const result = await fetchJSON(api+"/import/alfred",{method:"POST",headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({profile,generation,messages})});
+          body:JSON.stringify({profile,generation,reviewed_route,messages})});
         setArchive(null);
         setNotice(result.added+" new Originals saved. "+result.count+" messages in this file are available for recall.");
         window.dispatchEvent(new Event("brain-local-memory-updated"));
       } catch { setArchive(null); setNotice("Could not confirm this import. Check the profile and file. Selecting the same file again reuses its Originals."); }
       finally { setBusy(false); }
     }
-    async function open(ref) {
+    async function exportOriginals() {
+      setBusy(true);
+      try {
+        const data = await fetchJSON(api + "/export");
+        const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type:"application/json"}));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "hermes-brain-originals.json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch { setNotice("Hermes could not export the Originals."); }
+      finally { setBusy(false); }
+    }
+    function reviewAction(action) {
+      setNotice("");
+      setReview({action, generation:state.generation, profile:state.profile, observed_route:state.observed_route});
+    }
+    async function open(ref, scope = state?.profile) {
       ref = ref.trim().replace(/^⟨B-|^B-|⟩$/g, "");
       if (!/^[a-f0-9]{16}$/.test(ref)) { setNotice("Enter a Brain citation."); return; }
-      try { setSource(await fetchJSON(api + "/original/" + ref)); setNotice(""); }
-      catch { setSource(null); setNotice("This Original is unavailable in this profile."); }
+      if (!scope || !/^[a-f0-9]{64}$/.test(scope)) { setNotice("Select the originating Hermes profile."); return; }
+      try { setSource(await fetchJSON(api + "/original/" + ref + "?scope=" + encodeURIComponent(scope))); setNotice(""); }
+      catch { setSource(null); setNotice("Select the Hermes profile where you received this citation. Erased Originals are unavailable."); }
     }
     if (!state) return compact ? null : h("p",{role:"status"},notice || "Opening local memory…");
     if (compact && state.enabled && state.include_replies) {
@@ -101,29 +125,38 @@
       return h(Dialog,{title:"Review Alfred chat",cancel:()=>setArchive(null)},
         h("h2",null,"Review Alfred chat"), h("p",null,archive.file),
         h("p",null,archive.owners+" messages from the archive owner and "+(archive.messages.length-archive.owners)+" messages from Alfred."),
-        h("p",null,"Importing saves these Originals in this profile on this device. Relevant quotes can be sent to your configured model in later chats. These messages keep their archive speakers. Disabling memory stops their use until you select this file again. Erase local memory removes the copies."),
+        h("p",null,"Import these messages into local memory for " + archive.reviewed_route + ". Chat can cite matching Originals. You can read their words in this dashboard. Disabling memory stops their use until you select this file again."),
         h("div",{className:"flex gap-2 mt-3"},button("Import this chat",importArchive,{disabled:busy}),
           button("Cancel",()=>setArchive(null),{disabled:busy})));
     }
     if (review) {
-      return h(Dialog,{title:review === "approve_conversation" ? "Add Brain" : "Erase local memory", cancel:()=>setReview("")},
+      return h(Dialog,{title:review.action === "approve_conversation" ? "Add Brain" : "Erase local memory", cancel:()=>setReview("")},
         h("h2",{style:{fontSize:"1.25rem", fontWeight:600, marginBottom:"0.65rem"}},
-          review === "approve_conversation" ? "Enable local memory for this profile?" : "Erase local memory?"),
-        h("p",null,review === "approve_conversation"
-          ? "Brain will save new eligible text you type and Hermes’s final visible text replies in your personal terminal chats on this device. Both speakers are labeled. Your configured model provider can see relevant quotes in later chats. You can disable memory or erase these copies here."
+          review.action === "approve_conversation" ? "Enable local memory for this profile?" : "Erase local memory?"),
+        review.action === "approve_conversation" && h("p",null,h("strong",null,"Hermes via "),review.observed_route),
+        h("p",null,review.action === "approve_conversation"
+          ? "Save your new personal terminal messages and Hermes’s final replies on this device for the provider and endpoint above. Later chats on that route can show citations. The original words open in this dashboard. A different or unknown route pauses capture and recall until you review it."
           : "This removes all Brain Local Memory copies for this profile and turns capture off. Hermes manages its own chat transcripts and model history separately."),
-        h("div",{className:"flex gap-2 mt-3"},button(review === "approve_conversation" ? "Approve" : "Erase",() => act(review),{disabled:busy}),
+        h("div",{className:"flex gap-2 mt-3"},button(review.action === "approve_conversation" ? "Approve" : "Erase",() => act(review.action, review),{disabled:busy}),
           button("Cancel",() => setReview(""))), notice && h("p",{role:"status"},notice));
     }
-    const add = button(state.enabled ? "Include Hermes replies" : "Add Brain",() => {setNotice("");setReview("approve_conversation");});
-    if (compact) return add;
+    const add = button(state.enabled ? "Include Hermes replies" : "Add Brain",() => {
+      if (!state.observed_route) {
+        setNotice("Send one message in a personal Hermes terminal chat, then refresh to review its provider and endpoint.");
+        return;
+      }
+      reviewAction("approve_conversation");
+    });
+    if (compact) return h(React.Fragment,null,add,notice && h("p",{role:"status"},notice));
     return h("section",{className:"space-y-4 p-4"},h("h1",null,"Brain Local Memory"),
       h("p",null,(state.enabled ? (state.include_replies ? "Your messages and Hermes’s final replies are saved. " : "Only your messages are saved. ") : "Local memory is off. ") + state.count + " saved messages."),
+      state.observed_route && h("p",null,"Last observed Hermes route: " + state.observed_route),
       h("div",{className:"flex gap-2"},state.enabled ? button("Disable memory",() => act("disable"),{disabled:busy}) : add,
-        state.enabled && !state.include_replies && add, (state.enabled || state.count > 0) && button("Erase local memory",() => setReview("erase"))),
+        state.enabled && !state.include_replies && add, (state.enabled || state.count > 0) && button("Erase local memory",() => reviewAction("erase"))),
       state.include_replies && h("div",null,
         h("input",{type:"file",accept:".json,application/json",hidden:true,ref:chooser,"aria-label":"Choose Alfred chat file",onChange:chooseArchive}),
         button("Import an Alfred chat",()=>chooser.current.click(),{disabled:busy})),
+      state.count > 0 && button("Export Originals",exportOriginals,{disabled:busy}),
       (state.count > 0) && h("section",null,h("h2",null,"Open an Original"),
         h("input",{value:typed,"aria-label":"Brain citation",placeholder:"⟨B-…⟩",onChange:e=>setTyped(e.target.value)}),
         button("Open Original",()=>open(typed)),
