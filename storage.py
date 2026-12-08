@@ -399,7 +399,7 @@ ACTIVE_DISPLAY = re.compile(
 )
 BRAIN_CREDENTIAL = re.compile(r"ba_[A-Za-z0-9_-]{43}")
 COMMITMENT = re.compile(
-    r"(?:^|[.!?]\s+)[ \t]*(?:[-*]\s+)?"
+    r"(?:^[ \t]*|[.!?]\s+)(?:[-*]\s+)?"
     r"(?:(?:sure|absolutely|yes|okay|ok|of course|as requested|tomorrow)\s*[,—–-]\s*)?"
     r"(?P<subject>I[’']ll|I will|I(?:[’']m| am) going to|I (?:promise|commit|plan) to)\s+"
     r"(?!not\b|never\b)(?=\w)",

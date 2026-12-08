@@ -60,6 +60,27 @@ class PersonalConversation(unittest.TestCase):
     def ask(self, question, native="question"):
         return self.remember("new-chat", native, time.time(), question)
 
+    def test_commitment_sentence_boundaries_preserve_original_offsets(self):
+        for body in (
+            "  I will mend the clock.",
+            "Décidé!\t  I will mend the clock.",
+            "Ready?\u2003- Yes, I will mend the clock.",
+            "On Monday.\r\n  I will mend the clock.",
+        ):
+            with self.subTest(body=body):
+                offset = store.commitment_offset(body)
+                self.assertEqual(offset, body.index("I will"))
+                byte_offset = len(body[:offset].encode())
+                self.assertTrue(body.encode()[byte_offset:].startswith(b"I will"))
+        for body in (
+            "Ready!I will mend the clock.",
+            "\u00a0I will mend the clock.",
+            "\tI will mend the clock.",
+            "They said: “I will mend the clock.”",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(store.commitment_offset(body))
+
     def test_stock_dashboard_filename_loader_on_an_unapproved_profile(self):
         api_spec = importlib.util.spec_from_file_location("test_dashboard_backend", ROOT / "dashboard/plugin_api.py")
         api = importlib.util.module_from_spec(api_spec)
