@@ -225,7 +225,7 @@ def register(ctx):
             )
         # Never put an Original, excerpt, or stored text in the host's input history.
 
-    def reject(turn):
+    def reject(turn, *, unknown_recipient=True):
         # A failed, overlapping or unaccounted request cannot be repaired later in this turn.
         turn.rejected = True
         turn.recognized = False
@@ -233,7 +233,16 @@ def register(ctx):
         turn.completed = None
         turn.footer = ""
         turn.local_receipt = ""
-        storage.observe_route(None, expected_generation=turn.observation_generation)
+        if unknown_recipient:
+            storage.observe_route(None, expected_generation=turn.observation_generation)
+
+    def skipped(turn, route):
+        if turn is None:
+            return True
+        if turn.rejected and route != turn.route:
+            # Even after a same-recipient failure, a later fallback must invalidate the grant.
+            reject(turn)
+        return turn.rejected
 
     def pre_request(session_id="", platform="", turn_id="", api_request_id="", provider=None,
                     base_url=None, api_mode=None, api_call_count=None, retry_count=None):
@@ -241,7 +250,7 @@ def register(ctx):
         route = dispatch_route(provider, base_url, api_mode)
         with lock:
             turn = pending.get(key)
-            if turn is None or turn.rejected:
+            if skipped(turn, route):
                 return
             if (not route or type(api_call_count) is not int or api_call_count != turn.attempts + 1
                     or not isinstance(api_request_id, str) or not 0 < len(api_request_id) <= 512
@@ -280,15 +289,17 @@ def register(ctx):
         route = dispatch_route(provider, base_url, api_mode)
         with lock:
             turn = pending.get(key)
-            if turn is None or turn.rejected:
+            if skipped(turn, route):
                 return
             if (not turn.in_flight or not route or route != turn.route or api_request_id != turn.request_id
                     or type(api_call_count) is not int or turn.attempts != api_call_count
-                    or moa_references or not isinstance(response, dict) or response.get("_truncated")
-                    or response.get("upstream_provider")):
+                    or moa_references or not isinstance(response, dict) or response.get("upstream_provider")):
                 reject(turn)
                 return
             turn.in_flight = False
+            if finish_reason in ("length", "max_tokens", "content_filter", "refusal") or response.get("_truncated"):
+                reject(turn, unknown_recipient=False)
+                return
             message = response.get("assistant_message")
             if (finish_reason in ("tool_calls", "tool_use") and response.get("finish_reason") == finish_reason
                     and type(assistant_tool_call_count) is int and assistant_tool_call_count > 0
@@ -300,16 +311,24 @@ def register(ctx):
             turn.completed = completed_text(response, finish_reason, assistant_content_chars,
                                             assistant_tool_call_count)
             if turn.completed is None:
-                reject(turn)
+                # A sanitized or unusually formatted reply is unusable for capture;
+                # the paired request can still identify the approved logical destination.
+                reject(turn, unknown_recipient=finish_reason not in ("stop", "end_turn"))
                 return
             turn.recognized = True
 
-    def request_error(session_id="", platform="", turn_id=""):
+    def request_error(session_id="", platform="", turn_id="", api_request_id="", provider=None,
+                      base_url=None, api_mode=None, api_call_count=None):
         key = turn_key(session_id, turn_id, platform)
+        route = dispatch_route(provider, base_url, api_mode)
         with lock:
             turn = pending.get(key)
-            if turn is not None and not turn.rejected:
-                reject(turn)
+            if skipped(turn, route):
+                return
+            paired = (turn.in_flight and route is not None and route == turn.route
+                      and turn.request_id == api_request_id and type(api_call_count) is int
+                      and api_call_count == turn.attempts)
+            reject(turn, unknown_recipient=not paired)
 
     def append_original(response_text="", session_id="", platform="", turn_id="", **_):
         key = turn_key(session_id, turn_id, platform)
@@ -372,7 +391,9 @@ def register(ctx):
             if turn.footer and reply.endswith(turn.footer):
                 reply = reply[:-len(turn.footer)]
             if digest(reply) != turn.completed:
-                reject(turn)
+                # A settled same-route tool sequence may render a host-authored summary.
+                # Preserve its previous consent and skip the unverifiable final.
+                reject(turn, unknown_recipient=turn.attempts == 1)
                 return
         state = storage.observe_route(turn.route, expected_generation=turn.observation_generation)
         if (turn.generation is None or not state["enabled"] or state["generation"] != turn.generation
