@@ -307,11 +307,15 @@ def _route_granted(db, route, generation):
                       (generation, route, route)).fetchone() is not None
 
 
-def observe_route(route):
-    """Record what dispatch established. Once paused, returning to an old route never resumes it."""
+def observe_route(route, *, expected_generation=None):
+    """Record a dispatch observation. An outstanding completion cannot replace a newer decision."""
     route = route if _valid_route(route) else None
     with database() as db:
         stamp, _ = _retire_changed_observation(db)
+        if expected_generation is not None:
+            current = db.execute("SELECT generation FROM consent WHERE id=1").fetchone()[0]
+            if type(expected_generation) is not int or current != expected_generation:
+                return summary(db)
         if stamp is None:
             route = None
         db.execute("""UPDATE consent SET observed_route=?,observed_config=?,enabled=0,assistant_since=NULL,

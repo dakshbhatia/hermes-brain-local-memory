@@ -44,10 +44,12 @@ class PersonalConversation(unittest.TestCase):
         return store.remember_turn(*args, **kwargs, route=ROUTE, expected_generation=store.status()["generation"])
 
     def dispatch(self, hooks, key, text):
-        answer = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
-        result = hooks["llm_execution"](lambda: answer, **key, api_request_id="fixture",
+        envelope = dict(**key, api_request_id="fixture", api_call_count=1,
                         provider="custom", base_url="http://127.0.0.1:11434/v1", api_mode="chat_completions")
-        self.assertIs(result, answer)
+        self.assertIsNone(hooks["pre_api_request"](**envelope, retry_count=0))
+        response = {"finish_reason": "stop", "assistant_message": {"role":"assistant","content":text,"tool_calls":[]}}
+        self.assertIsNone(hooks["post_api_request"](**envelope, finish_reason="stop", response=response,
+                          assistant_content_chars=len(text), assistant_tool_call_count=0))
 
     def save(self, owner_text, final, sid="first", native="submission"):
         now = time.time()

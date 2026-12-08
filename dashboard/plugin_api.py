@@ -36,7 +36,7 @@ def status():
 def change(action: str, decision: Decision):
     try:
         profile = storage.import_profile_key()
-        if (decision.profile is not None or action in {"approve", "approve_conversation"}) and decision.profile != profile:
+        if decision.profile != profile:
             raise ValueError("The profile changed. Review its current state.")
         state = storage.change(action, decision.generation, reviewed_route=decision.reviewed_route)
         return private({**state, "profile": profile})

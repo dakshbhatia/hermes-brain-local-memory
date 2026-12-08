@@ -4,7 +4,6 @@ import hashlib
 import math
 import os
 import re
-import sqlite3
 import time
 from dataclasses import dataclass
 from threading import Lock
@@ -146,7 +145,11 @@ class PendingTurn:
     generation: int | None
     query: str
     user_digest: bytes | None
+    observation_generation: int
     route: str | None = None
+    request_id: str | None = None
+    tool_round: bool = False
+    rejected: bool = False
     attempts: int = 0
     in_flight: bool = False
     recognized: bool = False
@@ -159,32 +162,19 @@ def digest(text):
     return hashlib.sha256(text.encode()).digest()
 
 
-def field(obj, name):
-    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
-
-
-def final_completion(response, api_mode):
-    """Recognize only a single ordinary completed text. Never capture provider reasoning."""
-    if api_mode == "chat_completions":
-        choices = field(response, "choices")
-        if not isinstance(choices, (list, tuple)) or len(choices) != 1:
-            return None
-        choice = choices[0]
-        msg = field(choice, "message")
-        if (field(choice, "finish_reason") != "stop" or field(msg, "role") != "assistant"
-                or field(msg, "tool_calls") or field(msg, "function_call")):
-            return None
-        text = field(msg, "content")
-    elif api_mode == "anthropic_messages":
-        blocks = field(response, "content")
-        if (field(response, "role") != "assistant" or field(response, "stop_reason") != "end_turn"
-                or not isinstance(blocks, (list, tuple)) or len(blocks) != 1
-                or field(blocks[0], "type") != "text"):
-            return None
-        text = field(blocks[0], "text")
-    else:
+def completed_text(response, finish_reason, char_count, tool_count):
+    """Digest only the complete normalized visible text in stock's JSON-safe post event."""
+    if not isinstance(response, dict) or response.get("_truncated") or response.get("upstream_provider"):
         return None
-    if not isinstance(text, str) or not text.strip() or len(text) > MAX_BYTES:
+    if (finish_reason not in ("stop", "end_turn") or response.get("finish_reason") != finish_reason
+            or type(tool_count) is not int or tool_count != 0):
+        return None
+    message = response.get("assistant_message")
+    if not isinstance(message, dict) or message.get("role") != "assistant" or message.get("tool_calls") != []:
+        return None
+    text = message.get("content")
+    if (not isinstance(text, str) or not text.strip() or type(char_count) is not int
+            or len(text) != char_count or len(text) > MAX_BYTES or "\x00" in text):
         return None
     try:
         return digest(text) if len(text.encode()) <= MAX_BYTES else None
@@ -202,7 +192,6 @@ def add_memory(_args=None, **_):
 def register(ctx):
     pending = {}
     lock = Lock()
-    failures = (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error)
 
     def turn_key(session_id, turn_id, platform):
         if (platform == "cli" and isinstance(session_id, str) and isinstance(turn_id, str)
@@ -232,86 +221,101 @@ def register(ctx):
             pending[key] = PendingTurn(
                 native_id, timestamp, state["generation"] if authorized else None,
                 user_message if authorized and len(user_message) <= 4096 else "",
-                digest(user_message) if authorized else None,
+                digest(user_message) if authorized else None, state["generation"],
             )
         # Never put an Original, excerpt, or stored text in the host's input history.
 
-    def lose_route(key, turn):
-        with lock:
-            if pending.get(key) is not turn:
-                return
-            turn.generation = None
-            turn.recognized = False
-            turn.in_flight = False
-            turn.completed = None
-            turn.footer = ""
-            turn.local_receipt = ""
-        try:
-            storage.observe_route(None)
-        except failures:
-            pass
+    def reject(turn):
+        # A failed, overlapping or unaccounted request cannot be repaired later in this turn.
+        turn.rejected = True
+        turn.recognized = False
+        turn.in_flight = False
+        turn.completed = None
+        turn.footer = ""
+        turn.local_receipt = ""
+        storage.observe_route(None, expected_generation=turn.observation_generation)
 
-    def dispatch(next_call, *, session_id="", platform="", turn_id="", api_request_id="",
-                 provider=None, base_url=None, api_mode=None):
+    def pre_request(session_id="", platform="", turn_id="", api_request_id="", provider=None,
+                    base_url=None, api_mode=None, api_call_count=None, retry_count=None):
+        key = turn_key(session_id, turn_id, platform)
+        route = dispatch_route(provider, base_url, api_mode)
+        with lock:
+            turn = pending.get(key)
+            if turn is None or turn.rejected:
+                return
+            if (not route or type(api_call_count) is not int or api_call_count != turn.attempts + 1
+                    or not isinstance(api_request_id, str) or not 0 < len(api_request_id) <= 512
+                    or type(retry_count) is not int or retry_count != 0 or turn.in_flight
+                    or (turn.attempts and (not turn.tool_round or turn.route != route
+                                          or turn.request_id == api_request_id))):
+                reject(turn)
+                return
+            if not turn.attempts:
+                state = storage.status()
+                if state["generation"] != turn.observation_generation:
+                    reject(turn)
+                    return
+                if state["observed_route"] is not None and state["observed_route"] != route:
+                    state = storage.observe_route(None, expected_generation=turn.observation_generation)
+                    if state["observed_route"] is not None or state["generation"] != turn.observation_generation + 1:
+                        turn.rejected = True
+                        return
+                    turn.observation_generation = state["generation"]
+                    turn.generation = None
+            turn.attempts = api_call_count
+            turn.request_id = api_request_id
+            turn.route = route
+            turn.in_flight = True
+            turn.tool_round = False
+            turn.completed = None
+            if turn.attempts > 1:
+                # Tool rounds may establish an enrollment destination. Save only simple turns.
+                turn.generation = None
+
+    def post_request(session_id="", platform="", turn_id="", api_request_id="", provider=None,
+                     base_url=None, api_mode=None, api_call_count=None, finish_reason=None,
+                     assistant_content_chars=None, assistant_tool_call_count=None,
+                     response=None, moa_references=None):
+        key = turn_key(session_id, turn_id, platform)
+        route = dispatch_route(provider, base_url, api_mode)
+        with lock:
+            turn = pending.get(key)
+            if turn is None or turn.rejected:
+                return
+            if (not turn.in_flight or not route or route != turn.route or api_request_id != turn.request_id
+                    or type(api_call_count) is not int or turn.attempts != api_call_count
+                    or moa_references or not isinstance(response, dict) or response.get("_truncated")
+                    or response.get("upstream_provider")):
+                reject(turn)
+                return
+            turn.in_flight = False
+            message = response.get("assistant_message")
+            if (finish_reason in ("tool_calls", "tool_use") and response.get("finish_reason") == finish_reason
+                    and type(assistant_tool_call_count) is int and assistant_tool_call_count > 0
+                    and isinstance(message, dict) and message.get("role") == "assistant"
+                    and isinstance(message.get("tool_calls"), list)
+                    and len(message["tool_calls"]) == assistant_tool_call_count):
+                turn.tool_round = True
+                return
+            turn.completed = completed_text(response, finish_reason, assistant_content_chars,
+                                            assistant_tool_call_count)
+            if turn.completed is None:
+                reject(turn)
+                return
+            turn.recognized = True
+
+    def request_error(session_id="", platform="", turn_id=""):
         key = turn_key(session_id, turn_id, platform)
         with lock:
             turn = pending.get(key)
-        if turn is None:
-            return next_call()
-        # This is the logical recipient of the host attempt. Redirects inside its client
-        # are opaque, so Brain passes exactly the unchanged request and no saved words.
-        try:
-            has_attempt = isinstance(api_request_id, str) and 0 < len(api_request_id) <= 512
-            route = dispatch_route(provider, base_url, api_mode) if has_attempt else None
-            with lock:
-                turn.attempts += 1
-                attempt = turn.attempts
-                if (turn.in_flight or not route or (turn.route is not None and turn.route != route)):
-                    turn.generation = None
-                turn.recognized = False
-                turn.in_flight = True
-                turn.completed = None
-                turn.footer = ""
-                turn.local_receipt = ""
-                turn.route = route
-            prior_route = storage.status().get("observed_route")
-            if prior_route is not None and prior_route != route:
-                storage.observe_route(None)
-        except failures:
-            lose_route(key, turn)
-            return next_call()
-
-        try:
-            response = next_call()
-        except BaseException:
-            lose_route(key, turn)
-            raise
-
-        try:
-            completed = final_completion(response, api_mode)
-            with lock:
-                if pending.get(key) is not turn or turn.attempts != attempt:
-                    return response
-                turn.in_flight = False
-            if not route:
-                lose_route(key, turn)
-            elif completed is not None:
-                state = storage.observe_route(route)
-                with lock:
-                    if pending.get(key) is turn and turn.attempts == attempt:
-                        turn.recognized = True
-                        if (state["enabled"] and state["generation"] == turn.generation
-                                and state.get("approved_route") == route):
-                            turn.completed = completed
-        except failures:
-            lose_route(key, turn)
-        return response
+            if turn is not None and not turn.rejected:
+                reject(turn)
 
     def append_original(response_text="", session_id="", platform="", turn_id="", **_):
         key = turn_key(session_id, turn_id, platform)
         with lock:
             turn = pending.get(key)
-            if not turn or not turn.completed or not turn.query or not isinstance(response_text, str):
+            if not turn or not turn.completed or turn.generation is None or not turn.query or not isinstance(response_text, str):
                 return None
             if digest(response_text) != turn.completed:
                 return None
@@ -353,23 +357,29 @@ def register(ctx):
             turn = pending.pop(key, None)
         if turn is None:
             return
-        if not turn.recognized:
-            # A bypassed or unrecognized final cannot attest to the destination.
-            storage.observe_route(None)
+        if turn.rejected:
             return
-        if (not turn.completed or turn.in_flight or not isinstance(user_message, str)
-                or digest(user_message) != turn.user_digest):
+        if not turn.recognized or not turn.completed or turn.in_flight:
+            reject(turn)
             return
         reply = final_text(conversation_history, turn.native_id, assistant_response)
         if reply is None:
+            reject(turn)
             return
-        # A navigation-only final is not an assistant utterance about the earlier task.
+        # The host persists the transformed visible final. Never save these navigation words.
         local_only = bool(turn.local_receipt) and reply == turn.local_receipt
         if not local_only:
             if turn.footer and reply.endswith(turn.footer):
                 reply = reply[:-len(turn.footer)]
-            if digest(reply) != turn.completed or ctx.redact_text(reply, force=True) != reply:
+            if digest(reply) != turn.completed:
+                reject(turn)
                 return
+        state = storage.observe_route(turn.route, expected_generation=turn.observation_generation)
+        if (turn.generation is None or not state["enabled"] or state["generation"] != turn.generation
+                or state["approved_route"] != turn.route or state["observed_route"] != turn.route
+                or not isinstance(user_message, str) or digest(user_message) != turn.user_digest
+                or (not local_only and ctx.redact_text(reply, force=True) != reply)):
+            return
         _, generation = storage.remember_turn(
             session_id, turn.native_id, turn.timestamp, user_message,
             route=turn.route, expected_generation=turn.generation,
@@ -390,6 +400,8 @@ def register(ctx):
         default_platforms=("cli",),
     )
     ctx.register_hook("pre_llm_call", before_model)
-    ctx.register_middleware("llm_execution", dispatch)
+    ctx.register_hook("pre_api_request", pre_request)
+    ctx.register_hook("post_api_request", post_request)
+    ctx.register_hook("api_request_error", request_error)
     ctx.register_hook("transform_llm_output", append_original)
     ctx.register_hook("post_llm_call", after_model)

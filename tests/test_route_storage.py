@@ -59,6 +59,29 @@ class RouteStorage(unittest.TestCase):
         self.assertIsNone(unknown["observed_route"])
         self.assertFalse(unknown["enabled"])
 
+    def test_late_dispatch_cannot_replace_newer_route_or_owner_decision(self):
+        first = store.status()["generation"]
+        a = store.observe_route(A, expected_generation=first)
+        self.assertEqual(a["observed_route"], A)
+        approved = self.approve(A)
+        changed = store.observe_route(B, expected_generation=approved)
+        self.assertEqual(changed["observed_route"], B)
+        self.assertFalse(changed["enabled"])
+        self.assertEqual(store.observe_route(A, expected_generation=approved), changed)
+        enabled = self.approve(B)
+        disabled = store.change("disable", enabled)
+        self.assertEqual(store.observe_route(None, expected_generation=enabled), disabled)
+        self.assertEqual(store.observe_route(A, expected_generation=enabled), disabled)
+
+    def test_two_completions_from_same_generation_cannot_both_choose_a_route(self):
+        generation = store.status()["generation"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            states = list(pool.map(lambda route: store.observe_route(route, expected_generation=generation), (A, B)))
+        self.assertEqual(states[0], states[1])
+        self.assertEqual(states[0]["generation"], generation + 1)
+        self.assertIn(states[0]["observed_route"], (A, B))
+        self.assertEqual(store.observe_route(None, expected_generation=True), states[0])
+
     def test_both_read_paths_parent_and_stale_final(self):
         gen = self.approve(A)
         first = self.save("first", "Which varnish do we need?", "I will deliver the mulberry varnish.", A, gen)

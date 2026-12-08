@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,8 +26,9 @@ PLEDGE = "I will repaint the miniature semaphore before the parade."
 OWNER = "Which task will you personally do for the miniature semaphore?"
 
 
-def completion(text):
-    return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
+def result_body(text, finish="stop", calls=None):
+    return {"finish_reason": finish, "upstream_provider": None,
+            "assistant_message": {"role": "assistant", "content": text, "tool_calls": calls or []}}
 
 
 class DispatchConsent(unittest.TestCase):
@@ -40,7 +41,6 @@ class DispatchConsent(unittest.TestCase):
         self.admitted = self.enterContext(patch.object(plugin, "foreground_message"))
         self.admitted.side_effect = lambda *args: (args[-1][-1]["platform_message_id"], args[-1][-1]["timestamp"])
         plugin.register(SimpleNamespace(register_hook=self.hooks.__setitem__,
-                                        register_middleware=self.hooks.__setitem__,
                                         register_tool=lambda **kw: self.tools.update({kw["name"]: kw}),
                                         redact_text=lambda text, force: text))
 
@@ -52,13 +52,17 @@ class DispatchConsent(unittest.TestCase):
         self.assertIsNone(self.hooks["pre_llm_call"](**turn))
         return turn
 
-    def dispatch(self, turn, text, *, url=A, transport=None, mode="chat_completions", attempt="req"):
-        response = completion(text) if transport is None else transport
-        send = Mock(return_value=response)
-        self.assertIs(self.hooks["llm_execution"](
-            send, session_id=turn["session_id"], platform="cli", turn_id=turn["turn_id"],
-            api_request_id=attempt, provider="custom", base_url=url, api_mode=mode), response)
-        send.assert_called_once_with()
+    def event(self, turn, *, url=A, attempt="req", ordinal=1, mode="chat_completions"):
+        return dict(session_id=turn["session_id"], platform="cli", turn_id=turn["turn_id"],
+                    api_request_id=attempt, provider="custom", base_url=url, api_mode=mode,
+                    api_call_count=ordinal)
+
+    def dispatch(self, turn, text, *, url=A, attempt="req", ordinal=1, finish="stop", calls=None):
+        event = self.event(turn, url=url, attempt=attempt, ordinal=ordinal)
+        self.assertIsNone(self.hooks["pre_api_request"](**event, retry_count=0))
+        self.assertIsNone(self.hooks["post_api_request"](
+            **event, finish_reason=finish, assistant_content_chars=len(text),
+            assistant_tool_call_count=len(calls or []), response=result_body(text, finish, calls)))
 
     def show(self, turn, text):
         return self.hooks["transform_llm_output"](
@@ -134,15 +138,13 @@ class DispatchConsent(unittest.TestCase):
         state = plugin.storage.status()
         self.assertFalse(state["enabled"])
         self.assertEqual(state["count"], 2)
-        self.assertEqual(state["observed_route"], plugin.dispatch_route("custom", B, "chat_completions"))
+        self.assertIsNone(state["observed_route"])
+        state = plugin.storage.observe_route(plugin.dispatch_route("custom", B, "chat_completions"))
         plugin.storage.change("approve_conversation", state["generation"], reviewed_route=state["observed_route"])
         failed = self.prompt(ASK)
-        send = Mock(side_effect=OSError("no completion"))
-        with self.assertRaisesRegex(OSError, "no completion"):
-            self.hooks["llm_execution"](send, session_id=failed["session_id"], turn_id=failed["turn_id"],
-                                        platform="cli", api_request_id="genuine", provider="custom",
-                                        base_url=B, api_mode="chat_completions")
-        send.assert_called_once_with()
+        event = self.event(failed, url=B)
+        self.hooks["pre_api_request"](**event, retry_count=0)
+        self.hooks["api_request_error"](session_id=failed["session_id"], platform="cli", turn_id=failed["turn_id"])
         self.finish(failed, "Failure notice.")
         self.assertIsNone(plugin.storage.status()["observed_route"])
         self.assertEqual(plugin.storage.status()["count"], 2)
@@ -189,12 +191,63 @@ class DispatchConsent(unittest.TestCase):
             self.assertIn("Click Add Brain", tool["handler"]({}))
         self.assertEqual(plugin.storage.status(), before)
 
-    def test_ambiguous_tool_and_reasoning_payloads_are_never_final_utterances(self):
-        self.assertIsNone(plugin.final_completion({"choices": []}, "chat_completions"))
-        reply = completion(PLEDGE)
-        reply["choices"][0]["message"]["tool_calls"] = [{"id": "call"}]
-        self.assertIsNone(plugin.final_completion(reply, "chat_completions"))
-        a = {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": PLEDGE}]}
-        self.assertEqual(plugin.final_completion(a, "anthropic_messages"), hashlib.sha256(PLEDGE.encode()).digest())
-        a["content"].insert(0, {"type": "thinking", "thinking": "private scratch"})
-        self.assertIsNone(plugin.final_completion(a, "anthropic_messages"))
+    def test_tool_then_final_same_recipient_can_enable_review_without_capturing_preapproval(self):
+        turn = self.prompt("Give yourself memory for our next chat.")
+        calls = [{"id": "tool-one", "type": "function", "function": {"name": "brain_add_memory"}}]
+        self.dispatch(turn, "", finish="tool_calls", calls=calls)
+        self.assertIsNone(plugin.storage.status()["observed_route"])
+        self.dispatch(turn, "Open the dashboard.", ordinal=2, attempt="req2")
+        self.finish(turn, "Open the dashboard.")
+        state = plugin.storage.status()
+        self.assertEqual(state["observed_route"], plugin.dispatch_route("custom", A, "chat_completions"))
+        self.assertEqual(state["count"], 0)
+        self.assertFalse(state["enabled"])
+        plugin.storage.change("approve_conversation", state["generation"], reviewed_route=state["observed_route"])
+        mixed = self.prompt("Consult a tool.")
+        self.dispatch(mixed, "", finish="tool_calls", calls=calls)
+        self.dispatch(mixed, "Another route answered.", url=B, ordinal=2, attempt="req2")
+        self.finish(mixed, "Another route answered.")
+        self.assertIsNone(plugin.storage.status()["observed_route"])
+        self.assertEqual(plugin.storage.status()["count"], 0)
+
+    def test_absent_mismatched_duplicate_post_or_retry_never_writes(self):
+        for case in ("orphan", "duplicate", "id", "route", "retry", "upstream", "projected"):
+            with self.subTest(case=case):
+                self.approve()
+                turn = self.prompt(OWNER)
+                event = self.event(turn)
+                msg = result_body(PLEDGE)
+                if case != "orphan":
+                    self.hooks["pre_api_request"](**event, retry_count=int(case == "retry"))
+                event.update(api_request_id="other" if case == "id" else "req", base_url=B if case=="route" else A)
+                if case == "upstream":
+                    msg["upstream_provider"] = "different provider"
+                post = dict(**event, finish_reason="stop", assistant_content_chars=len(PLEDGE),
+                            assistant_tool_call_count=0, moa_references=[{"slot":1}] if case=="projected" else None,
+                            response=msg)
+                self.hooks["post_api_request"](**post)
+                if case == "duplicate":
+                    self.hooks["post_api_request"](**post)
+                self.finish(turn, PLEDGE)
+                self.assertFalse(plugin.storage.status()["enabled"])
+                self.assertEqual(plugin.storage.status()["count"], 0)
+
+    def test_late_success_cannot_overwrite_newer_route_observation(self):
+        self.approve()
+        turn = self.prompt(OWNER)
+        self.dispatch(turn, PLEDGE)
+        peer_route = plugin.dispatch_route("custom", B, "chat_completions")
+        peer = plugin.storage.observe_route(peer_route)
+        self.finish(turn, PLEDGE)
+        self.assertEqual(plugin.storage.status(), peer)
+
+    def test_only_complete_visible_ordinary_text_is_accepted(self):
+        expected = hashlib.sha256(PLEDGE.encode()).digest()
+        self.assertEqual(plugin.completed_text(result_body(PLEDGE), "stop", len(PLEDGE), 0), expected)
+        self.assertEqual(plugin.completed_text(result_body(PLEDGE,"end_turn"), "end_turn",len(PLEDGE),0), expected)
+        for body,reason,count,tool_count in (({}, "stop", len(PLEDGE), 0),
+                (result_body(PLEDGE, "stop", [{"id":"call"}]), "stop", len(PLEDGE), 1),
+                (result_body(PLEDGE), "length", len(PLEDGE), 0),
+                (result_body(PLEDGE), "stop", len(PLEDGE)+10, 0),
+                ({"_truncated":True}, "stop", len(PLEDGE), 0)):
+            self.assertIsNone(plugin.completed_text(body, reason, count, tool_count))

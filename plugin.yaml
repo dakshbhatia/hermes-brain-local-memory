@@ -3,7 +3,6 @@ version: 0.4.3
 requires_hermes: ">=0.23.6"
 description: Locally save and cite new personal terminal messages and final Hermes replies after dashboard consent.
 author: Brain
-provides_hooks: [pre_llm_call, transform_llm_output, post_llm_call]
+provides_hooks: [pre_llm_call, pre_api_request, post_api_request, api_request_error, transform_llm_output, post_llm_call]
 provides_tools: [brain_add_memory]
-provides_middleware: [llm_execution]
 python_dependencies: ["markdown-it-py>=3,<5"]
