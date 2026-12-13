@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, StrictInt, StrictStr
 
 # Hermes imports dashboard modules by filename. Load our own adjacent distribution module.
 source = spec_from_file_location(
@@ -19,6 +19,8 @@ router = APIRouter()
 
 class Decision(BaseModel):
     generation: StrictInt
+    profile: StrictStr | None = None
+    reviewed_route: StrictStr | None = None
 
 
 def private(data):
@@ -33,9 +35,11 @@ def status():
 @router.post("/control/{action}")
 def change(action: str, decision: Decision):
     try:
-        return private(
-            {**storage.change(action, decision.generation), "profile": storage.import_profile_key()}
-        )
+        profile = storage.import_profile_key()
+        if decision.profile != profile:
+            raise ValueError("The profile changed. Review its current state.")
+        state = storage.change(action, decision.generation, reviewed_route=decision.reviewed_route)
+        return private({**state, "profile": profile})
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from None
 
@@ -55,12 +59,14 @@ async def import_file(request: Request):
         payload = json.loads(data)
         if (
             type(payload) is not dict
-            or set(payload) != {"messages", "generation", "profile"}
+            or set(payload) != {"messages", "generation", "profile", "reviewed_route"}
+            or type(payload["reviewed_route"]) is not str
             or type(payload["profile"]) is not str
         ):
             raise ValueError()
         result = storage.import_alfred_chat(
-            payload["messages"], payload["generation"], expected_profile=payload["profile"]
+            payload["messages"], payload["generation"], expected_profile=payload["profile"],
+            reviewed_route=payload["reviewed_route"],
         )
     except PermissionError:
         raise HTTPException(
@@ -79,8 +85,15 @@ def recent():
 
 
 @router.get("/original/{ref}")
-def original(ref: str):
+def original(ref: str, scope: str | None = None):
+    if scope is not None and scope != storage.import_profile_key():
+        raise HTTPException(status_code=404, detail="Open the Original in its originating Hermes profile.")
     item = storage.original(ref)
     if item is None:
         raise HTTPException(status_code=404, detail="Original unavailable")
     return private(item)
+
+
+@router.get("/export")
+def export_originals():
+    return private(storage.export_originals())
