@@ -14,7 +14,7 @@ test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" -
 
 ## Add Brain
 
-1. Start a personal Hermes terminal chat and say **Give yourself memory for our next chat**. The setup tool directs you to the dashboard. A completed foreground model reply gives Brain a provider and endpoint to show you. This first exchange stays outside the archive.
+1. Start a personal Hermes terminal chat and say **Give yourself memory for our next chat**. If Hermes calls Brain's setup tool, it directs you to the dashboard. A completed foreground model reply gives Brain a provider and endpoint to show you. This first exchange stays outside the archive.
 2. In the dashboard for that profile, click **Add Brain**, review the provider, endpoint and transport, then choose **Approve**. The dashboard asks you to send a terminal message first if Hermes has yet to identify a supported route.
 3. Ask **What job will you take on for our picnic? Tell me what you’ll do.** After Hermes finishes, open a fresh chat in the same profile and ask **What did you say you’d do?** Open the returned Original in **Brain Local Memory**. In a terminal that displays a relative dashboard link as text, paste its citation into **Open Original**.
 
