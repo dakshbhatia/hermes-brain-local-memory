@@ -2,12 +2,14 @@
 
 Save new personal terminal messages and Hermes’s final replies on this device. In a later chat, Brain can cite a saved message from the same approved model route. Its Original opens in the Hermes dashboard with the full text and recorded speaker. The plugin uses SQLite and needs no Brain account or Brain API key.
 
-## Install the private candidate
+## Install
 
-From the reviewed plugin checkout, install its exact revision into your chosen Hermes Agent 0.23.6 profile. This command uses the local Git repository.
+Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagged release using the Hermes plugin manager.
 
 ```sh
-hermes plugins install "file://$PWD" --ref "$(git rev-parse HEAD)" --enable
+repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.3 | cut -f1)
+test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
 ## Add Brain
