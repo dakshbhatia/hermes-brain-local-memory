@@ -81,6 +81,51 @@ class PersonalConversation(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIsNone(store.commitment_offset(body))
 
+    def test_long_lines_keep_exact_offsets_and_attribution(self):
+        # CPU time allows for a busy test host. Repeated suffix scans used to
+        # take many seconds on each of these lines.
+        started = time.process_time()
+        claim = "I will mend the clock."
+        for prefix in ("Ready!" + " \t" * 60_000, "example " * 16_000 + "ends. ",
+                       "Décidé! " + "*open _open **open __open " * 5_000 + "done. ",
+                       "I will go? " * 12_000):
+            body = prefix + claim
+            offset = store.commitment_offset(body)
+            self.assertEqual(offset, len(prefix))
+            voice = store.recorded_voice(body, public_offset=offset)
+            self.assertEqual(voice, ("own", len(prefix), len(body), False))
+        self.assertIsNone(store.commitment_offset("example " * 16_000 + "ends here"))
+        self.assertIsNone(store.commitment_offset("Example " + "words " * 20_000 + ":  \n" + claim))
+        body = "I will work " * 12_000 + ", said Lee."
+        self.assertEqual(store.recorded_voice(body, public_offset=0), ("recorded", 0, len(body), False))
+        self.assertLess(time.process_time() - started, 5)
+
+    def test_shared_sentence_cues_do_not_cross_boundaries(self):
+        self.assertIsNone(store.recorded_voice("My promise- I will work"))
+        body = "I will go, she said. Yes, I will stay."
+        start = body.index("I will stay")
+        self.assertEqual(store.recorded_voice(body, public_offset=start), ("own", start, len(body), True))
+        body = "I will go and I will stay, said Kim."
+        self.assertEqual(store.recorded_voice(body, public_offset=0), ("recorded", 0, len(body), False))
+        body = "I will go. They wrote: I will stay."
+        self.assertEqual(store.recorded_voice(body, public_offset=0), ("own", 0, 10, True))
+        for marker in ("*", "_", "**", "__"):
+            body = marker + "I will carry " + "x" * 12_000 + "." + marker
+            self.assertEqual(store.recorded_voice(body), ("recorded", len(marker), len(body) - len(marker), False))
+
+    def test_index_long_unmatched_markers_then_reopen_the_original(self):
+        self.approve()
+        prefix = "Préface. " + "*word _word example " * 4_800 + "End. "
+        body = prefix + "I will carry the lantern."
+        self.assertLessEqual(len(body.encode()), plugin.MAX_BYTES)
+        self.save("What will you do?", body)
+        ref = store.source_id("first", "submission", "assistant")
+        self.assertEqual(store.promise_source("what did you say you’d do?", "next", 2, route=ROUTE), ref)
+        with store.database() as db:
+            voice = db.execute("SELECT kind, start, end, mixed FROM direct_voice_v3 WHERE ref=?", (ref,)).fetchone()
+        self.assertEqual(tuple(voice), ("own", len(prefix), len(body), 0))
+        self.assertEqual(store.original(ref)["text"], body)
+
     def test_stock_dashboard_filename_loader_on_an_unapproved_profile(self):
         api_spec = importlib.util.spec_from_file_location("test_dashboard_backend", ROOT / "dashboard/plugin_api.py")
         api = importlib.util.module_from_spec(api_spec)
