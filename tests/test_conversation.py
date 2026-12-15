@@ -710,6 +710,50 @@ class PersonalConversation(unittest.TestCase):
         self.assertGreater(a, 0)
         self.assertLessEqual(b - a, 1152)
 
+    def test_repeated_hits_preserve_the_best_tail_and_original_byte_span(self):
+        self.approve()
+        text = "Café. " + "7 " * 48_000 + "copper lanterns."
+        self.save("A list.", text)
+        self.save("Another list.", "7 blue ribbons.", native="decoy")
+        started = time.process_time()
+        answer = self.ask("What did you say about 7 lanterns?")
+        self.assertLess(time.process_time() - started, 2)
+        first = next(line for line in answer.splitlines() if line.startswith("- "))
+        self.assertIn("copper lanterns.", first)
+        ref = store.source_id("first", "submission", "assistant")
+        self.assertIn(ref, first)
+        begin, end = map(int, first.split("UTF-8 bytes ")[1][:-1].split(":"))
+        self.assertGreater(begin, 90_000)
+        self.assertLessEqual(end - begin, 1152)
+        self.assertIn(json.dumps(text.encode()[begin:end].decode()), first)
+        self.assertEqual(store.original(ref)["text"], text)
+
+    def test_dense_window_matches_sqlite_on_repeated_words_and_sentence_boundaries(self):
+        with store.database() as db:
+            query = store.snippet_query(db, ["cafe", "tide", "7"])
+            db.execute("CREATE VIRTUAL TABLE temp.reference_text USING fts5(body, tokenize='porter unicode61')")
+            for text in ("café " * 200, "7 " * 200 + "tides", "7. " * 150 + "Tides: café 7. " + "7 " * 100,
+                         "cafe\u0301、" * 160 + "🍵. 7 café tides " + " 7" * 90,
+                         "café " * 161 + "a b tides " + "水 " * 200):
+                with self.subTest(text=text[:8]):
+                    db.execute("INSERT OR REPLACE INTO reference_text(rowid,body) VALUES(1,?)", (text,))
+                    expected, = db.execute("""SELECT snippet(reference_text,0,char(1),char(2),char(3),32)
+                                             FROM reference_text WHERE reference_text MATCH ?""", (query,)).fetchone()
+                    self.assertEqual(store.bounded_snippet(db, text, query).strip("\x03"), expected.strip("\x03"))
+            with patch.object(store, "token_spans", return_value=[]):
+                self.assertEqual(store.bounded_snippet(db, "7 " * 200, query), "")
+            self.assertFalse(db.execute("SELECT 1 FROM main.sqlite_master WHERE name LIKE 'excerpt%'").fetchone())
+
+    def test_equivalent_query_words_are_highlighted_once_and_empty_terms_are_skipped(self):
+        terms = ["c" + a + "f" + e for a in "aàáâãä" for e in "eéèê"]
+        with store.database() as db:
+            query = store.snippet_query(db, terms)
+            self.assertEqual(query, '"cafe"')
+            self.assertEqual(store.bounded_snippet(db, "café " * 16_000, query).count("\x01"), 32)
+        with store.database() as db:
+            self.assertEqual(store.snippet_query(db, ["___", "\u19b0" * 3]), "")
+            self.assertEqual(store.bounded_snippet(db, "hello", ""), "")
+
     def test_broad_fact_question_offers_a_verified_field_and_its_actual_parent(self):
         self.approve()
         parent = "Can you write a field guide for the moonstone regatta?"

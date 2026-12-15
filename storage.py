@@ -680,10 +680,99 @@ def labeled_quote(row, name, offered=None):
     return f"- {name}: {json.dumps(excerpt, ensure_ascii=False)} ⟨B-{row.ref}⟩ [UTF-8 bytes {start}:{end}]"
 
 
+def snippet_query(db, terms):
+    """Use each Porter phrase once for highlighting, without changing the full-row rank."""
+    db.execute("CREATE VIRTUAL TABLE temp.excerpts USING fts5(body, tokenize='porter unicode61')")
+    db.execute("CREATE VIRTUAL TABLE temp.excerpt_vocab USING fts5vocab(excerpts,'instance')")
+    db.executemany("INSERT INTO excerpts(rowid,body) VALUES(?,?)", enumerate(terms, 1))
+    phrases = [[] for _ in terms]
+    for doc, stem in db.execute("SELECT doc,term FROM excerpt_vocab ORDER BY doc,offset"):
+        phrases[doc - 1].append(stem)
+    unique = {}
+    for term, phrase in zip(terms, phrases):
+        if phrase:
+            unique.setdefault(tuple(phrase), term)
+    return " OR ".join('"' + term + '"' for term in unique.values())
+
+
+def token_spans(db, text):
+    """Find unicode61 boundaries, including accents attached to a preceding letter."""
+    # Classify each non-ASCII character once with the same tokenizer. In
+    # "aXa aXa X", X gives three words as a letter, four as a separator,
+    # and two as a combining mark. This needs only the existing FTS5 module.
+    if not text.isascii():
+        db.executemany("INSERT INTO excerpts(rowid,body) VALUES(?,?)",
+                       ((-ord(c), f"a{c}a a{c}a {c}") for c in set(text) if not c.isascii()))
+        kinds = {-doc: {2: "\0", 3: "a", 4: " "}[count] for doc, count in db.execute(
+            "SELECT doc,count(*) FROM excerpt_vocab WHERE doc<0 GROUP BY doc")}
+        text = text.translate(kinds)
+    return [m.span() for m in re.finditer(r"[a-zA-Z0-9][a-zA-Z0-9\0]*", text)]
+
+
+def dense_window(text, spans, hits):
+    """FTS5's snippet scoring for one column of single-word search terms."""
+    # See https://github.com/sqlite/sqlite/blob/master/ext/fts5/fts5_aux.c
+    # Keep just the 32-token window in play. The full snippet() scorer
+    # examines every hit again at each candidate position.
+    best = score = start = 0
+    counts = {}
+    last_hit = edge = 0
+    for i, (left, _) in enumerate(spans):
+        if not i or re.search(r"[.:][ \t\r\n]+$", text[spans[i - 1][1]:left]):
+            sentence = i
+        while edge < i + 32 and edge < len(spans):
+            if (stem := hits.get(edge)) is not None:
+                score += 1 if stem in counts else 1000
+                counts[stem] = counts.get(stem, 0) + 1
+                last_hit = edge
+            edge += 1
+        if i == sentence:
+            sentence_score = score + (100 if i else 120)
+        if (stem := hits.get(i)) is None:
+            continue
+        if score > best:
+            best = score
+            start = max(0, min(i - (31 - (last_hit - i)) // 2, len(spans) - 32))
+        if i > sentence and sentence_score > best:
+            best, start = sentence_score, sentence
+        counts[stem] -= 1
+        if counts[stem]:
+            score -= 1
+        else:
+            del counts[stem]
+            score -= 1000
+    left = spans[start][0] if start else 0
+    right = spans[start + 31][1] if start + 32 < len(spans) else None
+    return text[left:right]
+
+
+def bounded_snippet(db, text, expression):
+    """Keep sparse matches unchanged. Ask SQLite to mark only the winning window on dense rows."""
+    if not expression:
+        return ""
+    db.execute("DELETE FROM excerpts WHERE rowid<=0")
+    db.execute("INSERT INTO excerpts(rowid,body) VALUES(0,?)", (text,))
+    hits = dict(db.execute("""SELECT offset,term FROM excerpt_vocab
+                           WHERE doc=0 AND term IN (SELECT term FROM excerpt_vocab WHERE doc>0)"""))
+    if len(hits) > 128:
+        spans = token_spans(db, text)
+        size, = db.execute("SELECT max(offset)+1 FROM excerpt_vocab WHERE doc=0").fetchone()
+        if len(spans) != size:
+            return ""  # Do not guess an offset if tokenizers disagree.
+        window = dense_window(text, spans, hits)
+        db.execute("UPDATE excerpts SET body=? WHERE rowid=0", (window,))
+    row = db.execute("""SELECT snippet(excerpts,0,char(1),char(2),char(3),32)
+                        FROM excerpts WHERE rowid=0 AND excerpts MATCH ?""", (expression,)).fetchone()
+    return row[0] if row else ""
+
+
 def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_question, request):
     if not terms:
         return []
     expression = " OR ".join('"' + term + '"' for term in terms)
+    excerpt_query = snippet_query(db, terms)
+    if not excerpt_query:
+        return []
     candidates = []
     surfaces = dict.fromkeys(terms)
     for linked in (False, True) if speaker != "human" and replies else (False,):
@@ -694,8 +783,7 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
             if linked
             else "e.rowid=a.rowid"
         )
-        query = f"""SELECT e.id,e.text,e.speaker,e.captured_at,a.id,a.text,
-                        snippet(memory_search,0,char(1),char(2),char(3),32),rank
+        query = f"""SELECT e.id,e.text,e.speaker,e.captured_at,a.id,a.text,rank
                     FROM memory_search JOIN model_memories a ON a.rowid=memory_search.rowid
                     JOIN model_memories e ON {relation}
                     WHERE memory_search MATCH ? AND a.session_id<>? AND a.replay_of IS NULL
@@ -707,7 +795,7 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
                            AND g.generation=c.generation
                         WHERE ar.id=e.id))
                     ORDER BY rank,e.captured_at DESC,e.id LIMIT 48"""
-        for ref, original, role, captured, anchor_id, anchor, snippet, bm25 in db.execute(
+        for ref, original, role, captured, anchor_id, anchor, bm25 in db.execute(
             query, (expression, session, int(replies), speaker, speaker, int(promise_only))
         ):
             if linked and ACKNOWLEDGMENT.fullmatch(original.strip()):
@@ -716,7 +804,7 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
                 continue
             if any(BRAIN_CREDENTIAL.search(t) or ACTIVE_DISPLAY.search(t) for t in (anchor, original)):
                 continue
-            fragment = snippet.strip("\x03")
+            fragment = bounded_snippet(db, anchor, excerpt_query).strip("\x03")
             plain = fragment.replace("\x01", "").replace("\x02", "")
             start = anchor.find(plain)
             marks = MARKED.findall(fragment)
