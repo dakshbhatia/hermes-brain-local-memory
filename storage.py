@@ -746,6 +746,25 @@ def dense_window(text, spans, hits):
     return text[left:right]
 
 
+def phrase_window(db, text, spans, hits):
+    # A word in Python can be a phrase to unicode61 (e.g. New Tai Lue
+    # vowels). If individual stems won a window without the phrase, locate
+    # consecutive stem tokens. Empty slots keep intervening words distinct.
+    # NUL cannot be part of a unicode61 token.
+    tokens = "\0" + "\0".join(hits.get(i, "") for i in range(len(spans))) + "\0"
+    phrases = {}
+    for doc, stem in db.execute("SELECT doc,term FROM excerpt_vocab WHERE doc>0 ORDER BY doc,offset"):
+        phrases.setdefault(doc, []).append(stem)
+    for phrase in phrases.values():
+        if len(phrase) < 2:
+            continue
+        at = tokens.find("\0" + "\0".join(phrase) + "\0")
+        if at >= 0:
+            first = tokens.count("\0", 0, at)
+            return text[spans[first][0]:spans[first + len(phrase) - 1][1]]
+    return None
+
+
 def bounded_snippet(db, text, expression):
     """Keep sparse matches unchanged. Ask SQLite to mark only the winning window on dense rows."""
     if not expression:
@@ -761,8 +780,15 @@ def bounded_snippet(db, text, expression):
             return ""  # Do not guess an offset if tokenizers disagree.
         window = dense_window(text, spans, hits)
         db.execute("UPDATE excerpts SET body=? WHERE rowid=0", (window,))
-    row = db.execute("""SELECT snippet(excerpts,0,char(1),char(2),char(3),32)
-                        FROM excerpts WHERE rowid=0 AND excerpts MATCH ?""", (expression,)).fetchone()
+    query = """SELECT snippet(excerpts,0,char(1),char(2),char(3),32)
+               FROM excerpts WHERE rowid=0 AND excerpts MATCH ?"""
+    row = db.execute(query, (expression,)).fetchone()
+    if row is None and len(hits) > 128:
+        # Retry only the exact original span and require SQLite to confirm it.
+        phrase = phrase_window(db, text, spans, hits)
+        if phrase:
+            db.execute("UPDATE excerpts SET body=? WHERE rowid=0", (phrase,))
+            row = db.execute(query, (expression,)).fetchone()
     return row[0] if row else ""
 
 
@@ -1243,12 +1269,17 @@ def prepare_voice_index(db, speaker):
             END""")
         db.execute("""INSERT INTO direct_voice_v3(ref) SELECT id FROM memories
                     WHERE speaker IN ('human','assistant') AND replay_of IS NULL""")
+    # Start each batch in the pending index, past the previous batch's last ref.
+    # CROSS JOIN keeps SQLite from restarting at the first memory for this speaker.
+    # A later call starts afresh for new rows and replies whose parent was erased.
     query = """SELECT v.ref,m.text,p.text FROM direct_voice_v3 v
-            JOIN memories m ON m.id=v.ref
+            CROSS JOIN memories m ON m.id=v.ref
             LEFT JOIN memories p ON p.id=m.owner_source AND p.session_id=m.session_id AND p.capture_route=m.capture_route
                 AND m.speaker='assistant' AND p.speaker='human' AND p.replay_of IS NULL
-            WHERE v.kind='pending' AND m.speaker=? LIMIT 64"""
-    while rows := db.execute(query, (speaker,)).fetchall():
+            WHERE v.kind='pending' AND v.ref>? AND m.speaker=? ORDER BY v.ref LIMIT 64"""
+    after = ""
+    while rows := db.execute(query, (after, speaker)).fetchall():
+        after = rows[-1][0]
         for ref, text, parent in rows:
             voice = recorded_voice(text, parent, public_offset=commitment_offset(text))
             if voice:
