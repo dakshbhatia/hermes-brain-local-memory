@@ -692,7 +692,7 @@ def snippet_query(db, terms):
     for term, phrase in zip(terms, phrases):
         if phrase:
             unique.setdefault(tuple(phrase), term)
-    return " OR ".join('"' + term + '"' for term in unique.values())
+    return " OR ".join('"' + term + '"' for term in unique.values()), tuple(unique)
 
 
 def token_spans(db, text):
@@ -710,7 +710,7 @@ def token_spans(db, text):
 
 
 def dense_window(text, spans, hits):
-    """FTS5's snippet scoring for one column of single-word search terms."""
+    """Choose a 32-token window using complete matches at each token position."""
     # See https://github.com/sqlite/sqlite/blob/master/ext/fts5/fts5_aux.c
     # Keep just the 32-token window in play. The full snippet() scorer
     # examines every hit again at each candidate position.
@@ -721,86 +721,129 @@ def dense_window(text, spans, hits):
         if not i or re.search(r"[.:][ \t\r\n]+$", text[spans[i - 1][1]:left]):
             sentence = i
         while edge < i + 32 and edge < len(spans):
-            if (stem := hits.get(edge)) is not None:
-                score += 1 if stem in counts else 1000
-                counts[stem] = counts.get(stem, 0) + 1
+            for key in hits.get(edge, ()):
+                score += 1 if key in counts else 1000
+                counts[key] = counts.get(key, 0) + 1
                 last_hit = edge
             edge += 1
         if i == sentence:
             sentence_score = score + (100 if i else 120)
-        if (stem := hits.get(i)) is None:
+        if i not in hits:
             continue
         if score > best:
             best = score
             start = max(0, min(i - (31 - (last_hit - i)) // 2, len(spans) - 32))
         if i > sentence and sentence_score > best:
             best, start = sentence_score, sentence
-        counts[stem] -= 1
-        if counts[stem]:
-            score -= 1
-        else:
-            del counts[stem]
-            score -= 1000
-    left = spans[start][0] if start else 0
-    right = spans[start + 31][1] if start + 32 < len(spans) else None
-    return text[left:right]
+        for key in hits[i]:
+            counts[key] -= 1
+            if counts[key]:
+                score -= 1
+            else:
+                del counts[key]
+                score -= 1000
+    return start
 
 
-def phrase_window(db, text, spans, hits):
-    # A word in Python can be a phrase to unicode61 (e.g. New Tai Lue
-    # vowels). If individual stems won a window without the phrase, locate
-    # consecutive stem tokens. Empty slots keep intervening words distinct.
-    # NUL cannot be part of a unicode61 token.
-    tokens = "\0" + "\0".join(hits.get(i, "") for i in range(len(spans))) + "\0"
-    phrases = {}
-    for doc, stem in db.execute("SELECT doc,term FROM excerpt_vocab WHERE doc>0 ORDER BY doc,offset"):
-        phrases.setdefault(doc, []).append(stem)
-    for phrase in phrases.values():
-        if len(phrase) < 2:
-            continue
-        at = tokens.find("\0" + "\0".join(phrase) + "\0")
-        if at >= 0:
-            first = tokens.count("\0", 0, at)
-            return text[spans[first][0]:spans[first + len(phrase) - 1][1]]
-    return None
+def phrase_starts(tokens, phrase):
+    """Knuth-Morris-Pratt finds overlapping occurrences in one pass per phrase."""
+    fallback = [0] * len(phrase)
+    matched = 0
+    for i in range(1, len(phrase)):
+        while matched and phrase[i] != phrase[matched]:
+            matched = fallback[matched - 1]
+        if phrase[i] == phrase[matched]:
+            matched += 1
+        fallback[i] = matched
+    matched = 0
+    for i, token in enumerate(tokens):
+        while matched and token != phrase[matched]:
+            matched = fallback[matched - 1]
+        if token == phrase[matched]:
+            matched += 1
+            if matched == len(phrase):
+                yield i + 1 - matched
+                matched = fallback[matched - 1]
+
+
+def phrase_matches(db, text, phrases):
+    # A Python word can span multiple unicode61 tokens (e.g. New Tai Lue
+    # vowels). SQLite merges overlapping highlights, so identify the complete
+    # ordered phrases in the token stream before choosing the excerpt.
+    tokens = [row[0] for row in db.execute("SELECT term FROM excerpt_vocab WHERE doc=0 ORDER BY offset")]
+    spans = token_spans(db, text)
+    if len(spans) != len(tokens):
+        return None
+    hits = {}
+    for index, phrase in enumerate(phrases):
+        for start in phrase_starts(tokens, phrase):
+            hits.setdefault(start, []).append(index)
+    if not hits:
+        return None
+    start = dense_window(text, spans, hits)
+    # Score starts in the window, retaining the full extent of each match.
+    positions = [(i, index) for i in range(start, start + 32) for index in hits.get(i, ())]
+    first = spans[positions[0][0]][0]
+    last = max(spans[i + len(phrases[index]) - 1][1] for i, index in positions)
+    return first, [index for _, index in positions], last - first
+
+
+def index_excerpt(db, text):
+    db.execute("DELETE FROM excerpts WHERE rowid<=0")
+    db.execute("INSERT INTO excerpts(rowid,body) VALUES(0,?)", (text,))
 
 
 def bounded_snippet(db, text, expression):
     """Keep sparse matches unchanged. Ask SQLite to mark only the winning window on dense rows."""
     if not expression:
         return ""
-    db.execute("DELETE FROM excerpts WHERE rowid<=0")
-    db.execute("INSERT INTO excerpts(rowid,body) VALUES(0,?)", (text,))
-    hits = dict(db.execute("""SELECT offset,term FROM excerpt_vocab
-                           WHERE doc=0 AND term IN (SELECT term FROM excerpt_vocab WHERE doc>0)"""))
+    index_excerpt(db, text)
+    hits = {i: (stem,) for i, stem in db.execute("""SELECT offset,term FROM excerpt_vocab
+            WHERE doc=0 AND term IN (SELECT term FROM excerpt_vocab WHERE doc>0)""")}
     if len(hits) > 128:
         spans = token_spans(db, text)
         size, = db.execute("SELECT max(offset)+1 FROM excerpt_vocab WHERE doc=0").fetchone()
         if len(spans) != size:
             return ""  # Do not guess an offset if tokenizers disagree.
-        window = dense_window(text, spans, hits)
+        start = dense_window(text, spans, hits)
+        left = spans[start][0] if start else 0
+        right = spans[start + 31][1] if start + 32 < len(spans) else None
+        window = text[left:right]
         db.execute("UPDATE excerpts SET body=? WHERE rowid=0", (window,))
     query = """SELECT snippet(excerpts,0,char(1),char(2),char(3),32)
                FROM excerpts WHERE rowid=0 AND excerpts MATCH ?"""
     row = db.execute(query, (expression,)).fetchone()
-    if row is None and len(hits) > 128:
-        # Retry only the exact original span and require SQLite to confirm it.
-        phrase = phrase_window(db, text, spans, hits)
-        if phrase:
-            db.execute("UPDATE excerpts SET body=? WHERE rowid=0", (phrase,))
-            row = db.execute(query, (expression,)).fetchone()
     return row[0] if row else ""
+
+
+def excerpt_matches(db, text, expression, phrases):
+    if any(len(phrase) > 1 for phrase in phrases):
+        index_excerpt(db, text)
+        return phrase_matches(db, text, phrases)
+    fragment = bounded_snippet(db, text, expression).strip("\x03")
+    marks = MARKED.findall(fragment)
+    start = text.find(fragment.replace("\x01", "").replace("\x02", ""))
+    if start < 0 or not marks:
+        return None
+    # On single-token queries each highlight identifies one Porter stem.
+    db.execute("DELETE FROM excerpts WHERE rowid<0")
+    db.executemany("INSERT INTO excerpts(rowid,body) VALUES(?,?)", enumerate(marks, -len(marks)))
+    stems = {phrase[0]: i for i, phrase in enumerate(phrases)}
+    words = db.execute("SELECT term FROM excerpt_vocab WHERE doc<0 ORDER BY doc")
+    matched = [stems[term] for (term,) in words if term in stems]
+    first = fragment.index("\x01")
+    return start + first, matched, fragment.rindex("\x02") - first
 
 
 def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_question, request):
     if not terms:
         return []
     expression = " OR ".join('"' + term + '"' for term in terms)
-    excerpt_query = snippet_query(db, terms)
+    excerpt_query, phrases = snippet_query(db, terms)
     if not excerpt_query:
         return []
-    candidates = []
-    surfaces = dict.fromkeys(terms)
+    needed = max(min(2, len(phrases)), (len(phrases) + 1) // 2)
+    best = {}
     for linked in (False, True) if speaker != "human" and replies else (False,):
         # There must be a source-proven reply to this very owner message. Adjoining rows,
         # repeated timestamps and text similarity are never used to infer a relationship.
@@ -830,76 +873,30 @@ def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_q
                 continue
             if any(BRAIN_CREDENTIAL.search(t) or ACTIVE_DISPLAY.search(t) for t in (anchor, original)):
                 continue
-            fragment = bounded_snippet(db, anchor, excerpt_query).strip("\x03")
-            plain = fragment.replace("\x01", "").replace("\x02", "")
-            start = anchor.find(plain)
-            marks = MARKED.findall(fragment)
-            if start >= 0 and marks:
-                surfaces.update(dict.fromkeys(marks))
-                first = fragment.index("\x01")
-                candidates.append(
-                    (
-                        ref,
-                        original,
-                        role,
-                        captured,
-                        linked,
-                        anchor_id,
-                        anchor,
-                        start + first,
-                        marks,
-                        bm25,
-                        fragment,
-                    )
-                )
-    if not candidates:
-        return []
-
-    # Use the same SQLite tokenizer for query and highlighted words. A stem and its inflections
-    # count as one clue even when a document repeats them with different endings.
-    surfaces = list(surfaces)
-    db.execute("CREATE VIRTUAL TABLE temp.recall_words USING fts5(word, tokenize='porter unicode61')")
-    db.execute("CREATE VIRTUAL TABLE temp.recall_vocab USING fts5vocab(recall_words,'instance')")
-    db.executemany("INSERT INTO recall_words(rowid,word) VALUES (?,?)", enumerate(surfaces, 1))
-    stems = {surfaces[doc - 1]: stem for doc, stem in db.execute("SELECT doc,term FROM recall_vocab")}
-    query_stems = list(dict.fromkeys(stems[t] for t in terms if t in stems))
-    query_pairs = set(zip(query_stems, query_stems[1:]))
-    best = {}
-    for (
-        ref,
-        original,
-        role,
-        captured,
-        linked,
-        anchor_id,
-        anchor,
-        offset,
-        marks,
-        bm25,
-        fragment,
-    ) in candidates:
-        matched = [stems[t] for t in marks if t in stems]
-        coverage = len(set(matched).intersection(query_stems))
-        needed = max(min(2, len(query_stems)), (len(query_stems) + 1) // 2)
-        if not coverage or (linked and (coverage < needed or (speaker is None and coverage < 2))):
-            continue
-        section = None
-        if len(original.encode()) > 1152:
-            section = field_section(original, request, terms)
-            if linked and not section:
-                continue  # The question alone cannot locate a particular answer inside a long reply.
-            if not linked and section and not section[0] <= offset < section[1]:
-                section = None
-        pairs = len(set(zip(matched, matched[1:])).intersection(query_pairs))
-        width = fragment.rindex("\x02") - fragment.index("\x01")
-        supports = original.rstrip().endswith("?") == wants_question
-        # With equal coverage and the right sentence kind, use evidence that matches in
-        # its own words before a reply whose only lexical support comes from its parent.
-        rank = (coverage, supports, -int(linked), pairs, -bm25, -width, captured, ref)
-        if ref not in best or best[ref][0] < rank:
-            parent = (anchor_id, anchor, offset) if linked and speaker is None else None
-            begin, end = section or (0 if linked else offset, None)
-            best[ref] = (rank, Evidence(ref, original, role, begin, end, parent))
+            evidence = excerpt_matches(db, anchor, excerpt_query, phrases)
+            if not evidence:
+                continue
+            offset, matched, width = evidence
+            coverage = len(set(matched))
+            if not coverage or (linked and (coverage < needed or (speaker is None and coverage < 2))):
+                continue
+            section = None
+            if len(original.encode()) > 1152:
+                section = field_section(original, request, terms)
+                if linked and not section:
+                    continue  # The question alone cannot locate a particular answer inside a long reply.
+                if not linked and section and not section[0] <= offset < section[1]:
+                    section = None
+            # Phrase IDs are their distinct positions in the original query.
+            pairs = len({a for a, b in zip(matched, matched[1:]) if b == a + 1})
+            supports = original.rstrip().endswith("?") == wants_question
+            # With equal coverage and the right sentence kind, use evidence that matches in
+            # its own words before a reply whose only lexical support comes from its parent.
+            rank = (coverage, supports, -int(linked), pairs, -bm25, -width, captured, ref)
+            if ref not in best or best[ref][0] < rank:
+                parent = (anchor_id, anchor, offset) if linked and speaker is None else None
+                begin, end = section or (0 if linked else offset, None)
+                best[ref] = (rank, Evidence(ref, original, role, begin, end, parent))
     return [row for _, row in sorted(best.values(), reverse=True)[:3]]
 
 

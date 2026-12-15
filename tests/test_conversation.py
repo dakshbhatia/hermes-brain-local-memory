@@ -730,7 +730,7 @@ class PersonalConversation(unittest.TestCase):
 
     def test_dense_window_matches_sqlite_on_repeated_words_and_sentence_boundaries(self):
         with store.database() as db:
-            query = store.snippet_query(db, ["cafe", "tide", "7"])
+            query, _ = store.snippet_query(db, ["cafe", "tide", "7"])
             db.execute("CREATE VIRTUAL TABLE temp.reference_text USING fts5(body, tokenize='porter unicode61')")
             for text in ("café " * 200, "7 " * 200 + "tides", "7. " * 150 + "Tides: café 7. " + "7 " * 100,
                          "cafe\u0301、" * 160 + "🍵. 7 café tides " + " 7" * 90,
@@ -757,14 +757,47 @@ class PersonalConversation(unittest.TestCase):
         self.assertEqual(refs("carrot\u19b0lotus"), ())
         self.assertEqual(store.original(ref)["text"], text)
 
+    def test_combined_phrase_and_word_keep_the_linked_reply(self):
+        generation = self.approve()["generation"]
+        parent = "lotus dill carrot thyme spruce " * 500 + "here comes lotus carrot spruce?"
+        self.save(parent, "The answer is baobab.")
+        ref = store.source_id("first", "submission", "assistant")
+
+        def refs(terms):
+            return store.source_refs("next", "q", time.time(), f"What did you say about {terms}?",
+                                     route=ROUTE, expected_generation=generation)
+
+        self.assertEqual(refs("lotus\u19b0carrot spruce"), (ref,))
+        self.assertEqual(refs("carrot\u19b0lotus spruce"), ())
+
+    def test_overlapping_phrases_count_as_distinct_ordered_clues(self):
+        generation = self.approve()["generation"]
+        self.save("Which zephyr lotus zephyr?", "The correct one.")
+        self.save("Which zephyr lotus?", "A decoy.", native="decoy")
+        terms = "zephyr\u19b0lotus lotus\u19b0zephyr"
+        refs = store.source_refs("next", "q", time.time(), f"What did you say about {terms}?",
+                                 route=ROUTE, expected_generation=generation)
+        self.assertEqual(refs, (store.source_id("first", "submission", "assistant"),))
+
+    def test_dense_overlapping_phrases_at_the_tail_keep_the_original_offset(self):
+        self.approve()
+        text = "7 7 6 8 " * 5000 + "7 " * 28_000 + "8"
+        self.save("My list.", text)
+        answer = self.ask("What did you say about 7\u19b07 7\u19b07\u19b08?")
+        line = next(line for line in answer.splitlines() if line.startswith("- "))
+        begin, end = map(int, line.split("UTF-8 bytes ")[1][:-1].split(":"))
+        self.assertEqual(end, len(text.encode()))
+        self.assertIn(json.dumps(text.encode()[begin:end].decode()), line)
+        self.assertIn(store.source_id("first", "submission", "assistant"), line)
+
     def test_equivalent_query_words_are_highlighted_once_and_empty_terms_are_skipped(self):
         terms = ["c" + a + "f" + e for a in "aàáâãä" for e in "eéèê"]
         with store.database() as db:
-            query = store.snippet_query(db, terms)
+            query, _ = store.snippet_query(db, terms)
             self.assertEqual(query, '"cafe"')
             self.assertEqual(store.bounded_snippet(db, "café " * 16_000, query).count("\x01"), 32)
         with store.database() as db:
-            self.assertEqual(store.snippet_query(db, ["___", "\u19b0" * 3]), "")
+            self.assertEqual(store.snippet_query(db, ["___", "\u19b0" * 3]), ("", ()))
             self.assertEqual(store.bounded_snippet(db, "hello", ""), "")
 
     def test_broad_fact_question_offers_a_verified_field_and_its_actual_parent(self):
