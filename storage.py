@@ -407,8 +407,18 @@ COMMITMENT = re.compile(
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 QUOTE_END = {'"': '"', "“": "”", "‘": "’", chr(96): chr(96)}
-EXAMPLE_INTRO = re.compile(r"\b(?:examples?|dialogue|sample|quoted text|quotation)\b[^.!?]*:\s*$", re.I)
+EXAMPLE_INTRO = re.compile(r"\b(?:examples?|dialogue|sample|quoted text|quotation)\b", re.I)
+PUNCTUATION = re.compile(r"[.!?]")
 ATTRIBUTION = re.compile(r"\b(?:examples?|sample|dialogue|said|wrote|replied|quoted)\s*:", re.I)
+
+
+def example_intro(prose):
+    # Only the final sentence can introduce an example. Check the colon
+    # once, then search that sentence once, even with many possible labels.
+    if not prose.rstrip().endswith(":"):
+        return False
+    start = 1 + max(prose.rfind(mark) for mark in ".!?")
+    return EXAMPLE_INTRO.search(prose, start) is not None
 
 
 def commitment_offset(text):
@@ -440,11 +450,11 @@ def commitment_offset(text):
                     masked.append(char)
             prose = "".join(masked)
             attribution = ATTRIBUTION.search(prose)
-            if EXAMPLE_INTRO.search(prose) or (attribution and not prose[attribution.end() :].strip()):
+            if example_intro(prose) or (attribution and not prose[attribution.end() :].strip()):
                 example = True
             elif not example and not attribution:
                 for match in COMMITMENT.finditer(prose):
-                    punctuation = re.search(r"[.!?]", prose[match.end() :])
+                    punctuation = PUNCTUATION.search(prose, match.end())
                     if not punctuation or punctuation[0] != "?":
                         return offset + match.start("subject")
         offset += len(line)

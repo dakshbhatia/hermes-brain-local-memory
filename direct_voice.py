@@ -13,7 +13,8 @@ class Voice(NamedTuple):
     mixed: bool = False
 
 
-MARKDOWN = MarkdownIt("commonmark")
+# Only block maps are used. Do not parse inline Markdown a second time.
+MARKDOWN = MarkdownIt("commonmark").disable("inline")
 PLEDGE = re.compile(
     r"(?<![^\W_])I(?:[’']ll| will|(?:[’']m| am) going to| (?:promise|commit|plan) to)\s+"
     r"(?!not\b|never\b)(?=\w)", re.I,
@@ -43,8 +44,40 @@ REPRODUCE = re.compile(
 )
 SPEAKER_LABEL = re.compile(r"^(?:[A-Z][\w’'-]*(?: [A-Z][\w’'-]*)?|From|Speaker \d+):$")
 ACK = re.compile(r"^(?:sure|absolutely|yes|okay|ok|of course|as requested|tomorrow)\s*[,—–-]\s*$", re.I)
-EMPHASIS = re.compile(r"(?<!\w)(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)")
+EMPHASIS_OPEN = re.compile(r"(?<!\w)[*_]")
+EMPHASIS_CLOSE = {
+    mark: re.compile(r"(?<=\S)" + re.escape(mark) + r"(?!\w)")
+    for mark in ("**", "__", "*", "_")
+}
+CLAUSE_BREAK = re.compile(r"[.!?]\s+")
+STOP = re.compile(r"[.!?](?=\s|$|[\x22”’*_`])")
+REPORT_SEPARATOR = re.compile(r"[:,—–]")
 OPEN_QUOTE = {'"': '"', "“": "”", "‘": "’", "'": "'", "`": "`"}
+
+
+def mask_emphasis(line):
+    """Blank paired markers without changing offsets or truncating long spans."""
+    display = list(line)
+    exhausted = set()
+    cursor = 0
+    while opener := EMPHASIS_OPEN.search(line, cursor):
+        start = opener.start()
+        cursor = start + 1
+        # Prefer a double marker, falling back to a single one. Each
+        # successful search consumes its span. A failed search rules out
+        # that marker for the rest of the line, so it can fail only once.
+        for mark in (line[start] * 2, line[start]):
+            body = start + len(mark)
+            if mark in exhausted or not line.startswith(mark, start) or body >= len(line) or line[body].isspace():
+                continue
+            closer = EMPHASIS_CLOSE[mark].search(line, body + 1)
+            if closer is None:
+                exhausted.add(mark)
+                continue
+            cursor = closer.end()
+            display[start:body] = display[closer.start():cursor] = " " * len(mark)
+            break
+    return "".join(display)
 
 
 def quote_mask(line, closing):
@@ -128,7 +161,7 @@ def scenario_delegation(parent):
 
 
 def supports_new_claim(text, start, parent, *, scenario=False):
-    if not parent or len(parent) > 900 or "\n" in parent:
+    if not parent or len(parent) > 900 or len(text) > 600 or "\n" in parent:
         return False
     if not scenario and (COMPOSE.search(parent) or ARTIFACT.search(parent) or any(c in parent for c in ('"', "“", "`", ">"))):
         return False
@@ -152,6 +185,50 @@ def supports_new_claim(text, start, parent, *, scenario=False):
     return any(word in requested_words for word in action_words[1:] if len(word) > 3)
 
 
+def pledge_contexts(prose, returning, line_end):
+    """Share sentence and attribution scans across pledges on the same line."""
+    signature = SIGNATURE.search(prose)
+    previous = stop = tag = None
+    report = separator = False
+    end = 0
+    for pledge in PLEDGE.finditer(prose):
+        start = pledge.start()
+        # Only the first pledge in a clause can have an empty or acknowledgment
+        # lead. Later ones inherit report cues and add only the intervening text.
+        parts = CLAUSE_BREAK.split(prose[previous:start])
+        first = previous is None or len(parts) > 1
+        previous = start
+        segment = parts[-1]
+        if first:
+            report = separator = False
+            segment = segment.lstrip(" \t#>*_-")
+        # Strip presentation marks before checking a return to the sender.
+        # A trailing dash or underscore can be markup now but internal text
+        # for a later pledge, so accumulate cues from the untrimmed segment.
+        lead = segment.rstrip(" \t#>*_-")
+        if first and returning:
+            if lead.startswith(returning[0]):
+                lead = lead[len(returning[0]):].strip()
+            if segment.startswith(returning[0]):
+                segment = segment[len(returning[0]):]
+        reported = (separator or REPORT_SEPARATOR.search(lead)) and (report or REPORT.search(lead))
+        separator = separator or bool(REPORT_SEPARATOR.search(segment))
+        report = report or bool(REPORT.search(segment))
+
+        # A stop can serve many pledges. Search for the next speech tag
+        # only when we pass the previous one or enter a new sentence.
+        if start >= end:
+            stop = STOP.search(prose, pledge.end())
+            end = stop.end() if stop else line_end
+            tag = SPEECH_TAG.search(prose, start, end)
+        elif tag and start > tag.start():
+            tag = SPEECH_TAG.search(prose, start, end)
+        if stop and stop[0] == "?":
+            continue
+        attributed = reported or tag or (signature and signature.start() >= start)
+        yield start, end, bool(attributed), first and (not lead or bool(ACK.fullmatch(lead)))
+
+
 def recorded_voice(body, parent=None, *, public_offset=None):
     if not PLEDGE.search(body):
         return None
@@ -167,6 +244,8 @@ def recorded_voice(body, parent=None, *, public_offset=None):
         parent and REPRODUCE.match(parent.strip()) and not ALSO_ASKED.search(parent)
         and (REPORT.search(parent) or any(q in parent for q in ('"', "“", "‘")))
     )
+    request_to_compose = bool(parent and COMPOSE.match(parent.strip()))
+    delegated = scenario_delegation(parent) and not rendition and not request_to_compose
     spans = []
     reported_block = False
     bounded_block = False
@@ -176,12 +255,7 @@ def recorded_voice(body, parent=None, *, public_offset=None):
     previous_blank = False
     for number, match in enumerate(re.finditer(r"[^\r\n]*(?:\r\n|[\r\n]|$)", body)):
         line = match[0].rstrip("\r\n")
-        display = list(line)
-        for emph in EMPHASIS.finditer(line):
-            width = len(emph[1])
-            display[emph.start() : emph.start() + width] = " " * width
-            display[emph.end() - width : emph.end()] = " " * width
-        prose = "".join(display)
+        prose = mask_emphasis(line)
         heading = prose.strip(" \t#*_-")
         if not heading:
             previous_blank = True
@@ -201,33 +275,16 @@ def recorded_voice(body, parent=None, *, public_offset=None):
         if returning and not external and not closing:
             reported_block = bounded_block = False
 
-        for pledge in PLEDGE.finditer(prose):
-            start = pledge.start()
-            stop = re.search(r"[.!?](?=\s|$|[\x22”’*_`])", prose[pledge.end():])
-            end = pledge.end() + stop.end() if stop else len(line.rstrip())
-            if stop and stop[0] == "?":
-                continue
-            prefix = prose[:start]
-            # A new sentence starts a new clause. A capital I in reported prose
-            # requires independent boundaries before it can count as the sender.
-            lead = re.split(r"[.!?]\s+", prefix)[-1].strip(" \t#>*_-")
-            if returning and lead.startswith(returning[0]):
-                lead = lead[len(returning[0]):].strip()
-            same_line_report = bool(REPORT.search(lead) and re.search(r"[:,—–]", lead))
-            attributed = (
-                external or mask[start] or reported_block or same_line_report
-                or SPEECH_TAG.search(prose[start:end]) or SIGNATURE.search(prose[start:])
-            )
-            if attributed:
+        for start, end, attributed, direct in pledge_contexts(prose, returning, len(line.rstrip())):
+            if external or mask[start] or reported_block or attributed:
                 kind = "recorded"
-            elif not lead or ACK.fullmatch(lead):
+            elif direct:
                 absolute = match.start() + start
                 # An established public claim still needs an unambiguous sender
                 # voice. New Markdown forms additionally need an authenticated
                 # native action request. A lack of either is evidence of wording
                 # only, never permission to present the pledge as owned.
-                request_to_compose = bool(parent and COMPOSE.match(parent.strip()))
-                if scenario_delegation(parent) and not rendition and not request_to_compose:
+                if delegated:
                     scoped = absolute == public_offset or supports_new_claim(body, absolute, parent, scenario=True)
                     kind = "scenario" if scoped else "recorded"
                 else:
