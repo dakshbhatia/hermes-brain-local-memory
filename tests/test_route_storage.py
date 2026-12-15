@@ -37,6 +37,66 @@ class RouteStorage(unittest.TestCase):
         store.remember_reply(session, "turn", stamp, saved, answer, route=route)
         return store.source_id(session, "turn", "assistant")
 
+    def test_voice_backfill_work_scales_with_the_pending_history(self):
+        self.approve(A)
+        with store.database() as db:
+            def backfill(size):
+                db.execute("SAVEPOINT history")
+                db.executemany("""INSERT INTO memories(id,session_id,captured_at,text,speaker,capture_route)
+                                  VALUES(?, 'prior', ?, 'I will mend it.', ?, ?)""",
+                               ((f"{i:016x}", i, "assistant" if i % 2 else "human", A) for i in range(size)))
+                # Count SQLite instructions, independent of machine speed and concurrent jobs.
+                steps = 0
+
+                def tick():
+                    nonlocal steps
+                    steps += 1000
+                    return 0
+
+                db.set_progress_handler(tick, 1000)
+                try:
+                    store.prepare_voice_index(db, "assistant")
+                finally:
+                    db.set_progress_handler(None, 0)
+                indexed = db.execute("""SELECT speaker,kind,count(*) FROM memories m JOIN direct_voice_v3 v
+                                        ON m.id=v.ref GROUP BY speaker,kind ORDER BY speaker""").fetchall()
+                self.assertEqual(indexed, [("assistant", "own", size // 2), ("human", "pending", size // 2)])
+                self.assertEqual(store.latest_direct(db, "assistant", "next"), f"{size - 1:016x}")
+                db.execute("ROLLBACK TO history")
+                db.execute("RELEASE history")
+                return steps
+
+            small = backfill(3072)
+            self.assertLess(backfill(12288), 6 * small)
+
+    def test_voice_backfill_revisits_earlier_refs_after_insertion_and_parent_erasure(self):
+        self.approve(A)
+        with store.database() as db:
+            def voice(ref):
+                return db.execute("SELECT kind,start,end,mixed FROM direct_voice_v3 WHERE ref=?", (ref,)).fetchone()
+
+            parent, reply, later = "1" * 16, "2" * 16, "f" * 16
+            store.save_message(db, parent, "prior", 1, "What will you do?", "human", route=A)
+            store.save_message(db, reply, "prior", 2, "**I will bind the atlas.**", "assistant",
+                               owner_source=parent, route=A)
+            store.save_message(db, later, "prior", 3, "All set.", "assistant", route=A)
+            store.prepare_voice_index(db, "assistant")
+            self.assertEqual(voice(reply)[0], "own")
+            self.assertEqual(voice(later)[0], "none")
+            self.assertEqual(voice(parent)[0], "pending")
+            db.execute("DELETE FROM memories WHERE id=?", (parent,))
+            self.assertIsNone(voice(parent))
+            self.assertEqual(voice(reply), ("pending", None, None, 0))
+            earlier = "0" * 16
+            store.save_message(db, earlier, "prior", 4, "I will paint the gate.", "assistant", route=A)
+            store.prepare_voice_index(db, "human")
+            self.assertEqual(voice(earlier)[0], "pending")
+            self.assertEqual(voice(reply)[0], "pending")
+            store.prepare_voice_index(db, "assistant")
+            self.assertEqual(voice(reply)[0], "recorded")
+            self.assertEqual(voice(earlier)[0], "own")
+            self.assertEqual(store.latest_direct(db, "assistant", "next"), earlier)
+
     def test_review_matches_current_observation_and_never_auto_resumes(self):
         initial = store.status()
         with self.assertRaises(ValueError):

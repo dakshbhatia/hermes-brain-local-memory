@@ -744,6 +744,19 @@ class PersonalConversation(unittest.TestCase):
                 self.assertEqual(store.bounded_snippet(db, "7 " * 200, query), "")
             self.assertFalse(db.execute("SELECT 1 FROM main.sqlite_master WHERE name LIKE 'excerpt%'").fetchone())
 
+    def test_dense_stems_do_not_hide_a_complete_phrase_at_the_tail(self):
+        self.approve()
+        task = "lotus\u19b0carrot"
+        text = "lotus dill carrot thyme " * 3900 + "here comes lotus carrot."
+        self.save("My list.", text)
+        ref = store.source_id("first", "submission", "assistant")
+        def refs(query):
+            return store.source_refs("next", "q", time.time(), query, route=ROUTE,
+                                     expected_generation=store.status()["generation"])
+        self.assertEqual(refs(task), (ref,))
+        self.assertEqual(refs("carrot\u19b0lotus"), ())
+        self.assertEqual(store.original(ref)["text"], text)
+
     def test_equivalent_query_words_are_highlighted_once_and_empty_terms_are_skipped(self):
         terms = ["c" + a + "f" + e for a in "aàáâãä" for e in "eéèê"]
         with store.database() as db:
