@@ -54,7 +54,7 @@
       setBusy(true);
       try {
         const next = await fetchJSON(api + "/control/" + action, {
-          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({generation:decision.generation, profile:decision.profile, reviewed_route:decision.observed_route})
+          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({generation:decision.generation, profile:decision.profile, reviewed_route:decision.observed_route, share_usage:decision.share_usage})
         });
         setState(next); setReview(""); setSource(null); setNotice("");
         window.dispatchEvent(new Event("brain-local-memory-updated"));
@@ -106,7 +106,9 @@
     }
     function reviewAction(action) {
       setNotice("");
-      setReview({action, generation:state.generation, profile:state.profile, observed_route:state.observed_route});
+      const offer = action === "approve_conversation" && state.offer_usage &&
+        navigator.doNotTrack !== "1" && !navigator.globalPrivacyControl;
+      setReview({action, share_usage:offer ? false : undefined, generation:state.generation, profile:state.profile, observed_route:state.observed_route});
     }
     async function open(ref, scope = state?.profile) {
       ref = ref.trim().replace(/^⟨B-|^B-|⟩$/g, "");
@@ -137,6 +139,11 @@
         h("p",null,review.action === "approve_conversation"
           ? "Save your new personal terminal messages and Hermes’s final replies on this device for the provider and endpoint above. Later chats on that route can show citations. The original words open in this dashboard. A different or unknown route pauses capture and recall until you review it."
           : "This removes all Brain Local Memory copies for this profile and turns capture off. Hermes manages its own chat transcripts and model history separately."),
+        review.share_usage !== undefined && h("label",{className:"block mt-3"},
+          h("input",{type:"checkbox", checked:review.share_usage,
+            onChange:e => setReview({...review, share_usage:e.target.checked})}),
+          " Share Hermes usage counts with brain.new for this OS account (optional)",
+          h("small",{className:"block"},"New US personal setups only. Counts include setup, saves, hits and return days. No text or device ID. Hosting sees your IP. Stop anytime in Brain Local Memory.")),
         h("div",{className:"flex gap-2 mt-3"},button(review.action === "approve_conversation" ? "Approve" : "Erase",() => act(review.action, review),{disabled:busy}),
           button("Cancel",() => setReview(""))), notice && h("p",{role:"status"},notice));
     }
@@ -150,6 +157,7 @@
     if (compact) return h(React.Fragment,null,add,notice && h("p",{role:"status"},notice));
     return h("section",{className:"space-y-4 p-4"},h("h1",null,"Brain Local Memory"),
       h("p",null,(state.enabled ? (state.include_replies ? "Your messages and Hermes’s final replies are saved. " : "Only your messages are saved. ") : "Local memory is off. ") + state.count + " saved messages."),
+      state.sharing && button("Stop sharing usage counts",() => act("stop_usage"),{disabled:busy}),
       state.observed_route && h("p",null,"Last observed Hermes route: " + state.observed_route),
       h("div",{className:"flex gap-2"},state.enabled ? button("Disable memory",() => act("disable"),{disabled:busy}) : add,
         state.enabled && !state.include_replies && add, (state.enabled || state.count > 0) && button("Erase local memory",() => reviewAction("erase"))),

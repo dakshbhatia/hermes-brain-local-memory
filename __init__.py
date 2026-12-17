@@ -11,7 +11,7 @@ from uuid import UUID
 
 from persistence_assembly import open_persistence_reader, profile_scope
 
-from . import storage
+from . import storage, usage
 from .routes import dispatch_route
 
 LOCAL_SESSION = re.compile(r"local-[0-9a-f]{64}")
@@ -213,6 +213,8 @@ def register(ctx):
         authorized = (state["enabled"] and state.get("approved_route") is not None
                       and state.get("approved_route") == state.get("observed_route")
                       and ctx.redact_text(user_message, force=True) == user_message)
+        if authorized:
+            usage.report("hermes", "ready")
         native_id, timestamp = admitted
         with lock:
             if len(pending) >= 256 and key not in pending:
