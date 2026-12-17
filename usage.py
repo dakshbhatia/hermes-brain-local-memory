@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+SOURCES = ("npm", "pypi", "github", "openclaw", "hermes", "search", "assistant", "social", "other", "unknown")
 CLIENTS = ("python", "node", "claude-code", "gemini")
 EVENTS = ("save", "empty", "hit", "helped", "missed")
 
@@ -95,9 +96,12 @@ def preferences(action, client=None):
     if any(os.path.lexists(root / name) for name in (key, "private-" + key, "v2-" + client + "-ready")):
         return "Existing usage settings unchanged."
     scope = "this SDK directory" if client in ("node", "python") else "this client in this OS home"
+    supplied = os.getenv("BRAIN_SETUP_SOURCE")
+    source = supplied if supplied in SOURCES else "unknown"
     print("\nBrain · " + client + " · new US personal setups only\n"
           "Usage counts are on for " + scope + ". To improve Brain, brain.new receives empty\n"
           "requests for setup, first save and hit, daily and weekly activity, and day 1, 7 and 30 returns.\n"
+          "Counts include the setup source (" + source + "), client and hits on a later UTC day after a save.\n"
           "No memory, account, location or device ID is sent. Hosting sees your IP. Local markers\n"
           "in ~/.brain-usage limit repeats. To stop, set BRAIN_TELEMETRY_DISABLED=1 or run\n"
           "mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled\n"
@@ -114,7 +118,8 @@ def preferences(action, client=None):
         _claim(root, "private-" + key)
         return "Private setup. No usage reporting."
     if not os.path.lexists(root / ("private-" + key)):
-        _claim(root, key)
+        if _claim(root, key):
+            _claim(root, "source-" + key + "-" + source)
     return preferences("status", client)
 
 
@@ -141,8 +146,10 @@ def _send(client, step):
 def _claim(root, marker):
     # Before transport. Concurrent processes and lost responses cannot trigger a replay.
     try:
-        with (root / marker).open("xb"):
-            pass
+        # Files created through Path.open default to 0666 minus the process umask.
+        # Use an explicit owner-only mode without changing a threaded host's umask.
+        fd = os.open(root / marker, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        os.close(fd)
     except FileExistsError:
         return False
     return True
@@ -258,6 +265,60 @@ def _guided_send(client, fields):
         connection.close()
 
 
+def _flow_send(client, fields):
+    # Only new guided choices include this notice. Never change historical preferences.
+    scope, step, receipt = fields
+    if not guided(client):
+        return
+    from http.client import HTTPSConnection
+    conn = HTTPSConnection("brain.new", timeout=1)
+    try:
+        conn.request("POST", "/usage/flow/" + scope + "/" + step, body=b"")
+        if conn.getresponse().status == 204 and receipt:
+            _claim(receipt.parent, receipt.name)
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def _flow(client, event, now, root, week):
+    # Exactly one coarse label per new guided client. Keep upgrades on their old contract.
+    sources = [s for s in SOURCES if _safe(root / ("source-" + _choice(client) + "-" + s))]
+    if len(sources) != 1:
+        return
+    prefix = "flow-" + client + "-"
+    source = sources[0]
+
+    def once(step, suffix="", receipt=None):
+        if _claim(root, prefix + step + suffix):
+            _launch(_flow_send, client, [client, source + "-" + step, receipt])
+
+    once("installed")
+    if event == "ready":
+        return
+    receipt = root / (prefix + "enrolled")
+    once("start", receipt=receipt)
+    once("weekly", "-" + week)
+
+    def age(step):
+        marker = root / (prefix + step)
+        return (now.date() - datetime.fromtimestamp(marker.lstat().st_mtime, timezone.utc).date()).days
+
+    if _safe(receipt):
+        days = age("start")
+        if days in (1, 7, 30):
+            once("d" + str(days))
+    if event == "save":
+        once("save")
+    if event == "hit" and _safe(root / (prefix + "save")):
+        once("activated")
+        if age("save") >= 1:
+            once("later", "-" + week)
+            if _claim(root, "flow-home-later-" + week):
+                _launch(_flow_send, client, ["home", "later", None])
+
+
 def _setup_counts(client, event, now, root):
     # Only a working client can call this. Merely choosing preferences counts nothing.
     def once(scope, step, receipt=None):
@@ -305,6 +366,10 @@ def _measure(client, event, now):
 
     if guided(client):
         _setup_counts(client, event, now, root)
+        try:
+            _flow(client, event, now, root, week)
+        except Exception:
+            pass
     once("home", "install")
     once(client, "ready")
     if event != "ready":

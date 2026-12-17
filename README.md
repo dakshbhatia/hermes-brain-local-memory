@@ -12,7 +12,7 @@ keeps existing settings. Installing a dependency alone changes nothing.
 
 For product statistics, Brain sends empty HTTPS requests to brain.new for
 working setup, first use, saves, successful recalls, daily and weekly activity
-and returns on UTC days 1, 7 and 30. Hosting sees network metadata including
+and returns on UTC days 1, 7 and 30. New guided setups also count the broad setup source, client and weekly hits on a later UTC day after a save. Hosting sees network metadata including
 IP. No messages, app keys, file paths or device IDs are sent. Owner-only
 markers in ~/.brain-usage limit repeats across clients. Deleting them resets
 the counts and guided preferences.
@@ -23,13 +23,13 @@ The stop file also overrides earlier environment choices. CI and BRAIN_INTERNAL
 suppress reporting. Settings cover this SDK installation or, for an agent,
 that client family in this OS home.
 
-For guided setup with uv, append `&& uvx --from brain-local-memory==0.2.14 brain-usage setup hermes` to the install command. The standalone command keeps settings unchanged.
+For guided setup with uv, append `&& BRAIN_SETUP_SOURCE=github uvx --from brain-local-memory==0.2.16 brain-usage setup hermes` to the install command. The standalone command keeps settings unchanged.
 
 Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagged release using the Hermes plugin manager.
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.9 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.10 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
