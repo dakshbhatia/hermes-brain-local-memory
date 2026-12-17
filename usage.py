@@ -11,20 +11,121 @@ EVENTS = ("save", "empty", "hit", "helped", "missed")
 FAMILIES = CLIENTS + ("codex", "cli", "mcp", "hermes", "openclaw")
 
 
+def _root():
+    return Path.home() / ".brain-usage"
+
+
+def _safe(path, directory=False):
+    try:
+        info = path.lstat()
+        import stat
+        return (hasattr(os, "getuid") and info.st_uid == os.getuid()
+                and not (info.st_mode & 0o077)
+                and (stat.S_ISDIR(info.st_mode) if directory else
+                     stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0))
+    except (OSError, RuntimeError):
+        return False
+
+
 def _blocked():
-    return any(os.environ.get(k) for k in ("CI", "DO_NOT_TRACK", "BRAIN_INTERNAL"))
+    if (any(os.getenv(k) for k in ("CI", "BRAIN_INTERNAL", "DO_NOT_TRACK",
+                                   "BRAIN_TELEMETRY_DISABLED", "GITHUB_ACTIONS", "GITLAB_CI",
+                                   "BUILDKITE", "JENKINS_URL", "TF_BUILD"))
+            or os.getenv("BRAIN_SHARE_USAGE") in ("off", "0", "false")):
+        return True
+    try:
+        root = _root()
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return False
+        if not _safe(root, True):
+            return True
+        (root / "disabled").lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError):
+        return True
+
+
+def _choice(client):
+    # SDK settings apply only to this package directory. No path or hash leaves the machine.
+    if client in ("node", "python"):
+        from hashlib import sha256
+        suffix = sha256(os.fsencode(Path(__file__).resolve().parent)).hexdigest()
+        return "guided-" + client + "-" + suffix
+    return "guided-" + client
+
+
+def guided(client):
+    try:
+        if client not in FAMILIES or "BRAIN_SHARE_USAGE" in os.environ or _blocked():
+            return False
+        root = _root()
+        key = _choice(client)
+        return (_safe(root, True) and not os.path.lexists(root / ("private-" + key))
+                and _safe(root / key))
+    except (OSError, RuntimeError):
+        return False
+
+
+def preferences(action, client=None):
+    """Owner terminal only. Never read an agent's protocol stream or enable from a pipe."""
+    import sys
+    if action == "off":
+        root = _directory()
+        if root is None:
+            raise ValueError("Unsafe settings directory")
+        _claim(root, "disabled")
+        return "Usage reporting disabled for all updated Brain clients in this home."
+    if client not in FAMILIES:
+        raise ValueError("Choose a client")
+    if action == "status":
+        return "Usage reporting " + ("on." if enabled(client) else "off.")
+    if action != "setup" or _blocked() or "BRAIN_SHARE_USAGE" in os.environ:
+        return "Existing privacy settings retained."
+    if (any(os.getenv(k) for k in ("CODEX_THREAD_ID", "CLAUDECODE", "GEMINI_CLI", "NONINTERACTIVE"))
+            or not (sys.stdin.isatty() and sys.stderr.isatty())):
+        return "No owner terminal. Usage settings unchanged."
+    root = _directory()
+    if root is None:
+        return "No safe settings directory. Usage settings unchanged."
+    key = _choice(client)
+    if any(os.path.lexists(root / name) for name in (key, "private-" + key, "v2-" + client + "-ready")):
+        return "Existing usage settings unchanged."
+    scope = "this SDK directory" if client in ("node", "python") else "this client in this OS home"
+    print("\nBrain · " + client + " · new US personal setups only\n"
+          "Usage counts are on for " + scope + ". To improve Brain, brain.new receives empty\n"
+          "requests for setup, first save and hit, daily and weekly activity, and day 1, 7 and 30 returns.\n"
+          "No memory, account, location or device ID is sent. Hosting sees your IP. Local markers\n"
+          "in ~/.brain-usage limit repeats. To stop, set BRAIN_TELEMETRY_DISABLED=1 or run\n"
+          "mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled\n"
+          "Outside the US, upgrading, sharing a machine or setting up for others? Choose private.\n"
+          "Enter = continue as US personal owner · P = private (same features): ",
+          file=sys.stderr, end="", flush=True)
+    try:
+        response = sys.stdin.readline()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return "Usage settings unchanged."
+    if not response or _blocked():
+        return "Usage settings unchanged."
+    if response != "\n":
+        _claim(root, "private-" + key)
+        return "Private setup. No usage reporting."
+    if not os.path.lexists(root / ("private-" + key)):
+        _claim(root, key)
+    return preferences("status", client)
 
 
 def lifecycle(client):
-    return (client in FAMILIES and not _blocked()
-            and os.environ.get("BRAIN_SHARE_USAGE") == client + ":v2")
+    return (client in FAMILIES and not _blocked() and
+            (os.environ.get("BRAIN_SHARE_USAGE") == client + ":v2" or guided(client)))
 
 
 def enabled(client):
-    if lifecycle(client):
-        return True
-    return (client in CLIENTS and os.environ.get("BRAIN_SHARE_USAGE") == client
-            and not any(os.environ.get(k) for k in ("CI", "DO_NOT_TRACK", "BRAIN_INTERNAL")))
+    return lifecycle(client) or (client in CLIENTS and not _blocked()
+                                 and os.environ.get("BRAIN_SHARE_USAGE") == client)
 
 
 def _send(client, step):
@@ -141,6 +242,40 @@ def _post_v2(family, step):
         connection.close()
 
 
+def _guided_send(client, fields):
+    scope, step, receipt = fields
+    if not guided(client):
+        return
+    from http.client import HTTPSConnection
+    connection = HTTPSConnection("brain.new", timeout=1)
+    try:
+        connection.request("POST", "/usage/setup/" + scope + "/" + step, body=b"")
+        if connection.getresponse().status == 204 and receipt:
+            _claim(receipt.parent, receipt.name)
+    except Exception:
+        pass
+    finally:
+        connection.close()
+
+
+def _setup_counts(client, event, now, root):
+    # Only a working client can call this. Merely choosing preferences counts nothing.
+    def once(scope, step, receipt=None):
+        if _claim(root, "setup-" + scope + "-" + step):
+            _launch(_guided_send, client, [scope, step, receipt])
+    once("home", "installed")
+    once(client, "installed")
+    if event == "ready":
+        return
+    receipt = root / "setup-enrolled"
+    once("home", "start", receipt)
+    if receipt.is_file():
+        first = datetime.fromtimestamp((root / "setup-home-start").lstat().st_mtime, timezone.utc).date()
+        age = (now.date() - first).days
+        if age in (1, 7, 30):
+            once("home", "d" + str(age))
+
+
 def _batch(client, steps):
     # Keep the same bounded process-exit budget even on a slow network.
     for family, step, receipt in steps:
@@ -168,6 +303,8 @@ def _measure(client, event, now):
         if _claim(root, key):
             steps.append((family, step, receipt))
 
+    if guided(client):
+        _setup_counts(client, event, now, root)
     once("home", "install")
     once(client, "ready")
     if event != "ready":
@@ -211,8 +348,34 @@ def coverage(confirm=False):
     return "No confirmation. Do not retry."
 
 
-if __name__ == "__main__":
+def main():
     import argparse
+    import sys
+    if sys.argv[1:2] in (["setup"], ["off"], ["status"]):
+        control = argparse.ArgumentParser(description="Manage local Brain usage counts.")
+        control.add_argument("action", choices=("setup", "off", "status"))
+        control.add_argument("client", choices=FAMILIES, nargs="?")
+        opts = control.parse_args()
+        try:
+            message = preferences(opts.action, opts.client)
+            print(message)
+            if message == "Usage reporting on." and opts.action == "setup" and opts.client in ("python", "node") and guided(opts.client):
+                # Verify a usable installed package rather than merely counting an installer.
+                if opts.client == "node":
+                    import subprocess
+                    entry = Path(__file__).resolve().parents[2] / "index.js"
+                    subprocess.run(["node", "--input-type=module", "-e",
+                                    "import {Brain} from " + repr(entry.as_uri()) +
+                                    "; if(typeof Brain!=='function')process.exit(1)"],
+                                   check=True, timeout=10)
+                else:
+                    from brain import Brain
+                    if not callable(Brain):
+                        raise ValueError("SDK unavailable")
+                report(opts.client, "ready")
+        except (ImportError, OSError, ValueError, RuntimeError):
+            control.error("Cannot update settings. Check the client and owner-only settings directory.")
+        return
     parser = argparse.ArgumentParser(description="Rate whether recalled memory helped. Sends only a client and vote to brain.new.")
     parser.add_argument("vote", choices=("helped", "missed", "coverage"))
     parser.add_argument("--share-once", action="store_true",
@@ -228,3 +391,7 @@ if __name__ == "__main__":
         parser.error("--share-once applies only to coverage")
     result = report(os.environ.get("BRAIN_SHARE_USAGE", "").split(":")[0], args.vote)
     print("Recorded." if result else "No confirmation. Requires opt-in and a previous hit. One attempt per week.")
+
+
+if __name__ == "__main__":
+    main()
