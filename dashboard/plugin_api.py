@@ -1,12 +1,13 @@
 """Authenticated dashboard controls for the active profile."""
 
 import json
+import os
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, StrictInt, StrictStr
+from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
 # Hermes imports dashboard modules by filename. Load our own adjacent distribution module.
 source = spec_from_file_location(
@@ -14,6 +15,9 @@ source = spec_from_file_location(
 )
 storage = module_from_spec(source)
 source.loader.exec_module(storage)
+usage_spec = spec_from_file_location("brain_hermes_usage", Path(__file__).resolve().parents[1] / "usage.py")
+usage = module_from_spec(usage_spec)
+usage_spec.loader.exec_module(usage)
 router = APIRouter()
 
 
@@ -21,6 +25,34 @@ class Decision(BaseModel):
     generation: StrictInt
     profile: StrictStr | None = None
     reviewed_route: StrictStr | None = None
+    share_usage: StrictBool | None = None
+
+
+def offer_counts(state):
+    if state["generation"] != 1 or state["enabled"] or state["count"] or "BRAIN_SHARE_USAGE" in os.environ or usage._blocked():
+        return False
+    return not any(os.path.lexists(usage._root() / name) for name in
+                   ("private-guided-hermes", "guided-hermes", "v2-hermes-ready"))
+
+
+def settings(state):
+    return {**state, "profile": storage.import_profile_key(), "offer_usage": offer_counts(state),
+            "sharing": usage.enabled("hermes")}
+
+
+def choose_counts(share):
+    # Called only after the reviewed profile, generation and model route commit.
+    try:
+        root = usage._directory()
+        if root is None or usage._blocked() or "BRAIN_SHARE_USAGE" in os.environ:
+            return
+        if not share:
+            usage.preferences("private", "hermes")
+        elif usage._claim(root, "guided-hermes"):
+            usage._claim(root, "source-guided-hermes-unknown")
+            usage._claim(root, "opted-in-hermes")
+    except (OSError, RuntimeError):
+        pass
 
 
 def private(data):
@@ -29,7 +61,7 @@ def private(data):
 
 @router.get("/status")
 def status():
-    return private({**storage.status(), "profile": storage.import_profile_key()})
+    return private(settings(storage.status()))
 
 
 @router.post("/control/{action}")
@@ -38,8 +70,21 @@ def change(action: str, decision: Decision):
         profile = storage.import_profile_key()
         if decision.profile != profile:
             raise ValueError("The profile changed. Review its current state.")
+        if action == "stop_usage":
+            state = storage.status()
+            if state["generation"] != decision.generation:
+                raise ValueError("The profile changed.")
+            usage.preferences("private", "hermes")
+            if usage.enabled("hermes"):
+                raise ValueError("Set BRAIN_TELEMETRY_DISABLED=1 before launch.")
+            return private(settings(state))
+        offer = action == "approve_conversation" and offer_counts(storage.status())
         state = storage.change(action, decision.generation, reviewed_route=decision.reviewed_route)
-        return private({**state, "profile": profile})
+        if offer and decision.share_usage is not None:
+            choose_counts(decision.share_usage)
+        if action == "approve_conversation":
+            usage.report("hermes", "ready")
+        return private(settings(state))
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from None
 

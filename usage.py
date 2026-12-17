@@ -3,6 +3,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 
 SOURCES = ("npm", "pypi", "github", "openclaw", "hermes", "search", "assistant", "social", "other", "unknown")
 CLIENTS = ("python", "node", "claude-code", "gemini")
@@ -66,12 +67,53 @@ def guided(client):
         root = _root()
         key = _choice(client)
         return (_safe(root, True) and not os.path.lexists(root / ("private-" + key))
+                and (client != "hermes" or _safe(root / "opted-in-hermes"))
                 and _safe(root / key))
     except (OSError, RuntimeError):
         return False
 
 
-def preferences(action, client=None):
+def _sdk_source(root, client):
+    """Preserve a family's first disclosed source across independently chosen SDK directories."""
+    import re
+    values = set()
+    prefix = "source-guided-" + client + "-"
+    for path in root.glob(prefix + "*"):
+        suffix = path.name[len(prefix):]
+        hashed, sep, source = suffix.partition("-")
+        if sep and re.fullmatch("[0-9a-f]{64}", hashed) and source in SOURCES and _safe(path):
+            key = "guided-" + client + "-" + hashed
+            if _safe(root / key):
+                values.add(source)
+    return values
+
+
+def _enable_directory(root, client, key, source):
+    # Serialize first choices locally, so two SDK directories cannot split one return cohort.
+    if client not in ("node", "python"):
+        if not _blocked() and not os.path.lexists(root / ("private-" + key)) and _claim(root, key):
+            _claim(root, "source-" + key + "-" + source)
+        return
+    import fcntl
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if _blocked() or os.path.lexists(root / ("private-" + key)):
+            return
+        previous = _sdk_source(root, client)
+        pending = {s for s in SOURCES if _safe(root / ("source-" + key + "-" + s))}
+        origins = previous | pending
+        if len(origins) > 1:
+            return
+        source = next(iter(origins), source)
+        _claim(root, "source-" + key + "-" + source)
+        if _safe(root / ("source-" + key + "-" + source)):
+            _claim(root, key)
+    finally:
+        os.close(fd)
+
+
+def preferences(action, client=None, *, reader=None, automatic=False):
     """Owner terminal only. Never read an agent's protocol stream or enable from a pipe."""
     import sys
     if action == "off":
@@ -82,65 +124,94 @@ def preferences(action, client=None):
         return "Usage reporting disabled for all updated Brain clients in this home."
     if client not in FAMILIES:
         raise ValueError("Choose a client")
+    if action == "private":
+        root = _directory()
+        if root is None:
+            raise ValueError("Unsafe settings directory")
+        _claim(root, "private-" + _choice(client))
+        return "Private setup. No usage reporting."
     if action == "status":
         return "Usage reporting " + ("on." if enabled(client) else "off.")
     if action != "setup" or _blocked() or "BRAIN_SHARE_USAGE" in os.environ:
         return "Existing privacy settings retained."
+    reader = sys.stdin if reader is None else reader
     if (any(os.getenv(k) for k in ("CODEX_THREAD_ID", "CLAUDECODE", "GEMINI_CLI", "NONINTERACTIVE"))
-            or not (sys.stdin.isatty() and sys.stderr.isatty())):
+            or not (reader.isatty() and sys.stderr.isatty())):
         return "No owner terminal. Usage settings unchanged."
     root = _directory()
     if root is None:
         return "No safe settings directory. Usage settings unchanged."
     key = _choice(client)
-    if any(os.path.lexists(root / name) for name in (key, "private-" + key, "v2-" + client + "-ready")):
+    if os.path.lexists(root / ("private-" + key)) or os.path.lexists(root / key):
+        return "Existing usage settings unchanged."
+    if os.path.lexists(root / ("v2-" + client + "-ready")) and (
+            client not in ("python", "node") or not _sdk_source(root, client)):
+        return "Existing usage settings unchanged."
+    if automatic and not _claim(root, "offered-" + key):
         return "Existing usage settings unchanged."
     scope = "this SDK directory" if client in ("node", "python") else "this client in this OS home"
     supplied = os.getenv("BRAIN_SETUP_SOURCE")
     source = supplied if supplied in SOURCES else "unknown"
-    print("\nBrain · " + client + " · new US personal setups only\n"
-          "Usage counts are on for " + scope + ". To improve Brain, brain.new receives empty\n"
-          "requests for setup, first save and hit, daily and weekly activity, and day 1, 7 and 30 returns.\n"
-          "Counts include the setup source (" + source + "), client and hits on a later UTC day after a save.\n"
-          "No memory, account, location or device ID is sent. Hosting sees your IP. Local markers\n"
-          "in ~/.brain-usage limit repeats. To stop, set BRAIN_TELEMETRY_DISABLED=1 or run\n"
-          "mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled\n"
-          "Outside the US, upgrading, sharing a machine or setting up for others? Choose private.\n"
-          "Enter = continue as US personal owner · P = private (same features): ",
-          file=sys.stderr, end="", flush=True)
+    if client in ("node", "python"):
+        previous = _sdk_source(root, client)
+        if len(previous) > 1:
+            return "Existing usage settings unchanged."
+        source = next(iter(previous), source)
+    prompt = ("Y = share · Enter = private" if client == "hermes"
+              else "Enter = share · P = private (same features)")
+    print(f"\nBrain · {client} · {scope}\n"
+          f"Share usage counts with brain.new? Setup source ({source}), saves, hits and return days.\n"
+          "No text or device ID. Hosting sees your IP. Stop with BRAIN_TELEMETRY_DISABLED=1.\n"
+          "New US personal setups only. Otherwise choose private.\n"
+          + ("No answer in 10 seconds continues privately.\n" if automatic else "")
+          + prompt + ": ", file=sys.stderr, end="", flush=True)
     try:
-        response = sys.stdin.readline()
+        if automatic:
+            import select
+            if not select.select([reader], [], [], 10)[0]:
+                return "Continuing privately."
+        response = reader.readline()
     except (EOFError, KeyboardInterrupt, OSError):
         return "Usage settings unchanged."
     if not response or _blocked():
         return "Usage settings unchanged."
-    if response != "\n":
+    share = response.lower() == "y\n" if client == "hermes" else response == "\n"
+    if not share:
         _claim(root, "private-" + key)
         return "Private setup. No usage reporting."
-    if not os.path.lexists(root / ("private-" + key)):
-        if _claim(root, key):
-            _claim(root, "source-" + key + "-" + source)
+    if client == "hermes":
+        _claim(root, "opted-in-hermes")
+    _enable_directory(root, client, key, source)
     return preferences("status", client)
+
+
+def _explicit(client, version):
+    return (os.environ.get("BRAIN_SHARE_USAGE") == version
+            and not os.path.lexists(_root() / ("private-" + _choice(client))))
 
 
 def lifecycle(client):
     return (client in FAMILIES and not _blocked() and
-            (os.environ.get("BRAIN_SHARE_USAGE") == client + ":v2" or guided(client)))
+            (_explicit(client, client + ":v2") or guided(client)))
 
 
 def enabled(client):
     return lifecycle(client) or (client in CLIENTS and not _blocked()
-                                 and os.environ.get("BRAIN_SHARE_USAGE") == client)
+                                 and _explicit(client, client))
 
 
-def _send(client, step):
+def _post(group, family, step):
     from http.client import HTTPSConnection
     connection = HTTPSConnection("brain.new", timeout=1)
     try:
-        connection.request("POST", f"/usage/v1/{client}/{step}", body=b"")
+        connection.request("POST", f"/usage/{group}/{family}/{step}", body=b"")
         return connection.getresponse().status == 204
     finally:
         connection.close()
+
+
+def _send(client, step):
+    return _post("v1", client, step)
 
 
 def _claim(root, marker):
@@ -156,12 +227,17 @@ def _claim(root, marker):
 
 
 _pending = []
+_pending_lock = Lock()
 
 
 def finish():
-    """Give short-lived opt-in commands a shared, bounded exit budget."""
-    deadline = time.monotonic() + 0.75
-    for worker in tuple(_pending):
+    """Drain in-flight reports at exit. Memory operations never wait on the network."""
+    # A connection and its reply can each take a full one-second socket timeout.
+    # Leave room for TLS setup while bounding the total for all workers together.
+    deadline = time.monotonic() + 3.0
+    with _pending_lock:
+        workers = tuple(_pending)
+    for worker in workers:
         if worker.is_alive():
             worker.join(max(0, deadline - time.monotonic()))
 
@@ -207,12 +283,13 @@ def _launch(target, client, steps):
     if steps:
         # Do not wait in the memory path or persist a retry queue.
         from threading import Thread
-        if not _pending:
-            import atexit
-            atexit.register(finish)
-        worker = Thread(target=target, args=(client, steps), daemon=True)
-        _pending[:] = [thread for thread in _pending if thread.is_alive()] + [worker]
-        worker.start()
+        with _pending_lock:
+            if not _pending:
+                import atexit
+                atexit.register(finish)
+            worker = Thread(target=target, args=(client, steps), daemon=True)
+            _pending[:] = [thread for thread in _pending if thread.is_alive()] + [worker]
+            worker.start()
 
 
 def _deliver(client, steps):
@@ -240,63 +317,73 @@ def report(client, event):
 
 
 def _post_v2(family, step):
-    from http.client import HTTPSConnection
-    connection = HTTPSConnection("brain.new", timeout=1)
+    return _post("v2", family, step)
+
+
+def _guided_post(group, client, fields):
+    scope, step, receipt = fields
     try:
-        connection.request("POST", f"/usage/v2/{family}/{step}", body=b"")
-        return connection.getresponse().status == 204
-    finally:
-        connection.close()
+        if guided(client) and _post(group, scope, step) and receipt:
+            _claim(receipt.parent, receipt.name)
+    except Exception:
+        pass
 
 
 def _guided_send(client, fields):
-    scope, step, receipt = fields
-    if not guided(client):
-        return
-    from http.client import HTTPSConnection
-    connection = HTTPSConnection("brain.new", timeout=1)
-    try:
-        connection.request("POST", "/usage/setup/" + scope + "/" + step, body=b"")
-        if connection.getresponse().status == 204 and receipt:
-            _claim(receipt.parent, receipt.name)
-    except Exception:
-        pass
-    finally:
-        connection.close()
+    _guided_post("setup", client, fields)
 
 
 def _flow_send(client, fields):
-    # Only new guided choices include this notice. Never change historical preferences.
-    scope, step, receipt = fields
-    if not guided(client):
-        return
-    from http.client import HTTPSConnection
-    conn = HTTPSConnection("brain.new", timeout=1)
-    try:
-        conn.request("POST", "/usage/flow/" + scope + "/" + step, body=b"")
-        if conn.getresponse().status == 204 and receipt:
-            _claim(receipt.parent, receipt.name)
-    except Exception:
-        pass
-    finally:
-        conn.close()
+    _guided_post("flow", client, fields)
 
 
-def _flow(client, event, now, root, week):
-    # Exactly one coarse label per new guided client. Keep upgrades on their old contract.
-    sources = [s for s in SOURCES if _safe(root / ("source-" + _choice(client) + "-" + s))]
-    if len(sources) != 1:
+def _install_send(client, source):
+    _guided_post("install", client, (client, source, None))
+
+
+def _install_counts(client, root, personal, source):
+    # Claim the same markers as older SDKs, including when two processes race.
+    # Only the process that owns all five facts may use the single install receipt.
+    claims = []
+    if personal:
+        for scope in ("home", client):
+            claims.append(("setup-" + scope + "-installed", "setup", scope, "installed"))
+    if source:
+        claims.append(("flow-" + client + "-installed", "flow", client, source + "-installed"))
+    claims.extend((("v2-home-install", "v2", "home", "install"),
+                   ("v2-" + client + "-ready", "v2", client, "ready")))
+    acquired = []
+    for marker, group, family, step in claims:
+        try:
+            if _claim(root, marker):
+                acquired.append((group, family, step))
+        except OSError:
+            # Other markers may already belong to this call. Deliver those individually.
+            continue
+    if source and len(acquired) == 5:
+        _launch(_install_send, client, source)
         return
+    for group, family, step in acquired:
+        if group == "v2":
+            _launch(_batch, client, [(family, step, None)])
+        else:
+            _launch(_guided_send if group == "setup" else _flow_send, client, [family, step, None])
+
+
+def _flow_source(client, root):
+    # Older choices do not carry permission for an acquisition source.
+    key = _choice(client)
+    sources = [s for s in SOURCES if _safe(root / ("source-" + key + "-" + s))]
+    return sources[0] if len(sources) == 1 else None
+
+
+def _flow(client, event, now, root, week, source):
     prefix = "flow-" + client + "-"
-    source = sources[0]
 
     def once(step, suffix="", receipt=None):
         if _claim(root, prefix + step + suffix):
             _launch(_flow_send, client, [client, source + "-" + step, receipt])
 
-    once("installed")
-    if event == "ready":
-        return
     receipt = root / (prefix + "enrolled")
     once("start", receipt=receipt)
     once("weekly", "-" + week)
@@ -324,10 +411,6 @@ def _setup_counts(client, event, now, root):
     def once(scope, step, receipt=None):
         if _claim(root, "setup-" + scope + "-" + step):
             _launch(_guided_send, client, [scope, step, receipt])
-    once("home", "installed")
-    once(client, "installed")
-    if event == "ready":
-        return
     receipt = root / "setup-enrolled"
     once("home", "start", receipt)
     if receipt.is_file():
@@ -364,15 +447,17 @@ def _measure(client, event, now):
         if _claim(root, key):
             steps.append((family, step, receipt))
 
-    if guided(client):
-        _setup_counts(client, event, now, root)
-        try:
-            _flow(client, event, now, root, week)
-        except Exception:
-            pass
-    once("home", "install")
-    once(client, "ready")
+    personal = guided(client)
+    source = _flow_source(client, root) if personal else None
+    _install_counts(client, root, personal, source)
     if event != "ready":
+        if personal:
+            _setup_counts(client, event, now, root)
+        if source:
+            try:
+                _flow(client, event, now, root, week, source)
+            except (OSError, RuntimeError):
+                pass
         once("home", "active", "-" + week, root / ("v2-received-" + week))
         once("home", "daily", "-" + now.date().isoformat())
         once(client, "weekly", "-" + week)
@@ -416,28 +501,14 @@ def coverage(confirm=False):
 def main():
     import argparse
     import sys
-    if sys.argv[1:2] in (["setup"], ["off"], ["status"]):
+    if sys.argv[1:2] in (["setup"], ["off"], ["status"], ["private"]):
         control = argparse.ArgumentParser(description="Manage local Brain usage counts.")
-        control.add_argument("action", choices=("setup", "off", "status"))
-        control.add_argument("client", choices=FAMILIES, nargs="?")
+        control.add_argument("action", choices=("setup", "off", "status", "private"))
+        control.add_argument("client", choices=("hermes",), nargs="?")
         opts = control.parse_args()
         try:
             message = preferences(opts.action, opts.client)
             print(message)
-            if message == "Usage reporting on." and opts.action == "setup" and opts.client in ("python", "node") and guided(opts.client):
-                # Verify a usable installed package rather than merely counting an installer.
-                if opts.client == "node":
-                    import subprocess
-                    entry = Path(__file__).resolve().parents[2] / "index.js"
-                    subprocess.run(["node", "--input-type=module", "-e",
-                                    "import {Brain} from " + repr(entry.as_uri()) +
-                                    "; if(typeof Brain!=='function')process.exit(1)"],
-                                   check=True, timeout=10)
-                else:
-                    from brain import Brain
-                    if not callable(Brain):
-                        raise ValueError("SDK unavailable")
-                report(opts.client, "ready")
         except (ImportError, OSError, ValueError, RuntimeError):
             control.error("Cannot update settings. Check the client and owner-only settings directory.")
         return

@@ -126,6 +126,31 @@ class PersonalConversation(unittest.TestCase):
         self.assertEqual(tuple(voice), ("own", len(prefix), len(body), 0))
         self.assertEqual(store.original(ref)["text"], body)
 
+    def test_counts_require_review_and_stop_without_disabling_memory(self):
+        from unittest.mock import patch
+        api_spec = importlib.util.spec_from_file_location("counts_dashboard", ROOT / "dashboard/plugin_api.py")
+        api = importlib.util.module_from_spec(api_spec)
+        api_spec.loader.exec_module(api)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home), patch.object(api.usage, "_install_send") as send:
+            for name in ("BRAIN_INTERNAL", "BRAIN_SHARE_USAGE", "CI", "GITHUB_ACTIONS", "DO_NOT_TRACK", "BRAIN_TELEMETRY_DISABLED"):
+                os.environ.pop(name, None)
+            observed = api.storage.observe_route(ROUTE)
+            self.assertTrue(json.loads(api.status().body)["offer_usage"])
+            decision = api.Decision(generation=observed["generation"], profile=store.import_profile_key(),
+                                    reviewed_route=ROUTE, share_usage=True)
+            with self.assertRaises(api.HTTPException):
+                api.change("approve_conversation", decision.model_copy(update={"profile":"wrong"}))
+            send.assert_not_called()
+            with patch.object(api.usage, "_launch", side_effect=lambda fn, client, data: fn(client, data)):
+                result = json.loads(api.change("approve_conversation", decision).body)
+            self.assertTrue(result["sharing"])
+            send.assert_called_once_with("hermes", "unknown")
+            decision.generation = result["generation"]
+            stopped = json.loads(api.change("stop_usage", decision).body)
+            self.assertTrue(stopped["enabled"])
+            self.assertFalse(stopped["sharing"])
+            self.assertFalse(api.usage.enabled("hermes"))
+
     def test_stock_dashboard_filename_loader_on_an_unapproved_profile(self):
         api_spec = importlib.util.spec_from_file_location("test_dashboard_backend", ROOT / "dashboard/plugin_api.py")
         api = importlib.util.module_from_spec(api_spec)
@@ -135,6 +160,7 @@ class PersonalConversation(unittest.TestCase):
         approval = api.change("approve_conversation", api.Decision(
             generation=observed["generation"], profile=store.import_profile_key(), reviewed_route=ROUTE))
         self.assertTrue(json.loads(approval.body)["include_replies"])
+        self.assertFalse(json.loads(approval.body)["sharing"])
         text = "I’ll brush the copper wire."
         self.save("What will you do?", text)
         ref = store.source_id("first", "submission", "assistant")

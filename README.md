@@ -4,34 +4,17 @@ Save new personal terminal messages and Hermes’s final replies on this device.
 
 ## Install
 
-Guided setup for a new personal US installation shows usage counts on before
-the first report. Press P and Enter to keep it private with the same features.
-Use private mode outside the US, on shared machines, for upgrades or when
-acting for someone else. Without an interactive owner terminal the setup
-keeps existing settings. Installing a dependency alone changes nothing.
-
-For product statistics, Brain sends empty HTTPS requests to brain.new for
-working setup, first use, saves, successful recalls, daily and weekly activity
-and returns on UTC days 1, 7 and 30. New guided setups also count the broad setup source, client and weekly hits on a later UTC day after a save. Hosting sees network metadata including
-IP. No messages, app keys, file paths or device IDs are sent. Owner-only
-markers in ~/.brain-usage limit repeats across clients. Deleting them resets
-the counts and guided preferences.
-
-Set BRAIN_TELEMETRY_DISABLED=1 or DO_NOT_TRACK=1 before launch. To stop all
-updated clients in this OS home, run `mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled`.
-The stop file also overrides earlier environment choices. CI and BRAIN_INTERNAL
-suppress reporting. Settings cover this SDK installation or, for an agent,
-that client family in this OS home.
-
-For guided setup with uv, append `&& BRAIN_SETUP_SOURCE=github uvx --from brain-local-memory==0.2.16 brain-usage setup hermes` to the install command. The standalone command keeps settings unchanged.
-
 Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagged release using the Hermes plugin manager.
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.10 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.11 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
+
+**Sharing starts off.** In **Add Brain**, check the optional usage box to share
+counts. Leave it blank to keep them private. Both choices give you the same features.
+[What gets counted](#usage-counts)
 
 ## Add Brain
 
@@ -53,19 +36,29 @@ To import an Alfred chat, choose **Import an Alfred chat** and select one UTF-8 
 
 The profile database is `plugin-data/brain-local-memory/data.db`. Hermes retains plugin data on uninstall. To remove the records, erase them before uninstalling. Before returning to v0.4.2, export any records you need and erase this profile’s Brain data. That version cannot enforce route-bound grants.
 
-## Optional setup and return counts
+## What the plugin can access
 
-Outside guided setup, reporting starts off. For your own profile only, set `BRAIN_SHARE_USAGE` to `hermes:v2`
-in the host environment before starting it. Unset it to stop. Earlier settings keep
-their original behavior. CI, DO_NOT_TRACK and BRAIN_INTERNAL disable reporting.
+The plugin reads foreground events, the active profile, configuration file
+metadata and any conversation file you explicitly import. It keeps messages
+in the profile database. It does not store API keys, run shell commands or
+start a background service. The optional counts below use short-lived HTTPS
+requests. Hermes manages its own model connections.
 
-On Unix, empty files under ~/.brain-usage count first setup and first use, activity
-once per day and week per home, weekly client activity, first save and hit,
-a later hit after a save, and returns on UTC days 1 and 7. Removing the files resets
-the counts. Empty HTTPS requests to brain.new name the event and client family or
-home scope. The host sees network metadata including IP. No text, IDs, file paths
-or keys are sent. A failed request is never retried.
+## Usage counts
 
-From the plugin repository directory, after using local memory this UTC week, run `python3 -I usage.py coverage`
-for an offline check. Add `--share-once` to voluntarily report whether this home
-received a weekly acknowledgement. This separate survey works with ongoing reporting off.
+Choose **Stop sharing usage counts** in the dashboard to stop reporting
+for this plugin in your OS account. The setting is independent of saving
+messages. Installation alone sends no usage report. Automation should
+leave this choice to the owner. Earlier private choices stay private.
+
+With sharing on, empty HTTPS requests to brain.new count setup, client,
+broad setup source, first use, saves, successful recalls, later-day hits,
+daily and weekly activity, and returns on UTC days 1, 7 and 30. Hosting
+sees your IP. No messages, keys, paths or device IDs are sent. Private
+markers in `~/.brain-usage` limit repeats. Deleting them resets counts
+and choices. There is no retry if delivery fails.
+
+To disable reports before launch, set `BRAIN_TELEMETRY_DISABLED=1` or
+`DO_NOT_TRACK=1`. CI and `BRAIN_INTERNAL` also suppress reports. To stop
+all updated clients, including earlier environment choices, run
+`mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled`.
