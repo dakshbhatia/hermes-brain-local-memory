@@ -8,7 +8,7 @@ Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagge
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.7 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.8 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
@@ -31,3 +31,20 @@ Only foreground personal CLI turns with matching host-issued session, message an
 To import an Alfred chat, choose **Import an Alfred chat** and select one UTF-8 JSON file containing an array of `{role, content}` messages. Review the file and route before choosing **Import this chat**. The file may contain up to 2,000 messages or 2 MiB, with a maximum of 96 KiB per message. Archive-owner and Alfred messages keep their speaker labels. Importing the identical file again on the same route reuses its Originals.
 
 The profile database is `plugin-data/brain-local-memory/data.db`. Hermes retains plugin data on uninstall. To remove the records, erase them before uninstalling. Before returning to v0.4.2, export any records you need and erase this profile’s Brain data. That version cannot enforce route-bound grants.
+
+## Optional setup and return counts
+
+Off by default. For your own profile only, set `BRAIN_SHARE_USAGE` to `hermes:v2`
+in the host environment before starting it. Unset it to stop. Earlier settings keep
+their original behavior. CI, DO_NOT_TRACK and BRAIN_INTERNAL disable reporting.
+
+On Unix, empty files under ~/.brain-usage count first setup and first use, activity
+once per day and week per home, weekly client activity, first save and hit,
+a later hit after a save, and returns on UTC days 1 and 7. Removing the files resets
+the counts. Empty HTTPS requests to brain.new name the event and client family or
+home scope. The host sees network metadata including IP. No text, IDs, file paths
+or keys are sent. A failed request is never retried.
+
+From the plugin repository directory, after using local memory this UTC week, run `python3 -I usage.py coverage`
+for an offline check. Add `--share-once` to voluntarily report whether this home
+received a weekly acknowledgement. This separate survey works with ongoing reporting off.

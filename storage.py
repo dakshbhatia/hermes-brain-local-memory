@@ -1015,6 +1015,11 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
                 break
         if capture and not save_message(db, key, session, timestamp, text, "human", route=route):
             return "", None
+    if capture and __package__:
+        from . import usage
+        if cuts:
+            usage.report("hermes", "hit")
+        usage.report("hermes", "save")
     context = ""
     if cuts:
         guidance = (
