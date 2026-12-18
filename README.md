@@ -1,5 +1,10 @@
 # Brain Local Memory for Hermes
 
+**Adding memory to an app?** Use the [Brain app SDK](https://brain.new/docs/agent.md).
+Install `brain-new` from PyPI or npm. In Python, import `brain`. The PyPI package
+named `brain` is unrelated. Save in the app, restart it and open a citation to
+check the original message. Keep the developer’s personal chat profile separate.
+
 Save new personal terminal messages and Hermes’s final replies on this device. In a later chat, Brain can cite a saved message from the same approved model route. Its Original opens in the Hermes dashboard with the full text and recorded speaker. The plugin uses SQLite and needs no Brain account or Brain API key.
 
 ## Install
