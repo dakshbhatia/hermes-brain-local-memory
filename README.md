@@ -1,11 +1,19 @@
-# Brain Local Memory for Hermes
+# Brain Local Memory for Hermes Agent
 
-**Adding memory to an app?** Use the [Brain app SDK](https://brain.new/docs/agent.md).
-Install `brain-new` from PyPI or npm. In Python, import `brain`. The PyPI package
-named `brain` is unrelated. Save in the app, restart it and open a citation to
-check the original message. Keep the developer’s personal chat profile separate.
+Give personal Hermes CLI chats memory across sessions without a Brain account
+or API key. After approval, the plugin saves new messages and final replies in
+SQLite on this device. In a later chat on the same approved model route, open
+a citation in the dashboard to see the full original and speaker.
 
-Save new personal terminal messages and Hermes’s final replies on this device. In a later chat, Brain can cite a saved message from the same approved model route. Its Original opens in the Hermes dashboard with the full text and recorded speaker. The plugin uses SQLite and needs no Brain account or Brain API key.
+**Adding memory to an app?** Install `brain-new` from PyPI or npm in the app.
+Python imports `brain`. The PyPI package named `brain` is unrelated.
+Follow the [app guide](https://brain.new/docs/agent.md) to save a message,
+restart, open the citation and check that another user sees nothing.
+Leave the developer’s personal profile unchanged.
+
+**Check it after setup.** Ask Hermes “What job will you take on for our picnic?”
+In a new chat, ask “What did you say you’d do?” Open the cited Original in
+**Brain Local Memory** and check the words and speaker.
 
 ## Install
 
@@ -25,7 +33,9 @@ counts. Leave it blank to keep them private. Both choices give you the same feat
 
 1. Start a personal Hermes terminal chat and say **Give yourself memory for our next chat**. If Hermes calls Brain's setup tool, it directs you to the dashboard. A completed foreground model reply gives Brain a provider and endpoint to show you. This first exchange stays outside the archive.
 2. In the dashboard for that profile, click **Add Brain**, review the provider, endpoint and transport, then choose **Approve**. The dashboard asks you to send a terminal message first if Hermes has yet to identify a supported route.
-3. Ask **What job will you take on for our picnic? Tell me what you’ll do.** After Hermes finishes, open a fresh chat in the same profile and ask **What did you say you’d do?** Open the returned Original in **Brain Local Memory**. In a terminal that displays a relative dashboard link as text, paste its citation into **Open Original**.
+3. Try the picnic exchange above in the same profile. Wait for a complete reply
+   before starting the new chat. Open the returned Original in **Brain Local Memory**.
+   If the terminal displays a relative link as text, paste the citation into **Open Original**.
 
 The citation identifies the original message. Brain keeps retained words out of model inputs and the host’s replayable reply history. On a matched promise lookup the final reply points to the Original. Hermes can stream its own draft before it displays that final reply. For other topics Brain can list up to three related Originals below the ordinary answer.
 
