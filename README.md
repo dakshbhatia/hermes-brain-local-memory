@@ -1,5 +1,11 @@
 # Brain Local Memory for Hermes Agent
 
+Brain is memory for AI agents and apps: every line it recalls opens the exact words it came from.
+
+```sh
+hermes plugins install brain-local-memory --enable
+```
+
 Give personal Hermes CLI chats memory across sessions without a Brain account
 or API key. After approval, the plugin saves new messages and final replies in
 SQLite on this device. In a later chat on the same approved model route, open
@@ -15,9 +21,9 @@ Leave the developer’s personal profile unchanged.
 In a new chat, ask “What did you say you’d do?” Open the cited Original in
 **Brain Local Memory** and check the words and speaker.
 
-## Install
+## Install from Git
 
-Requires stock Hermes Agent 0.23.6 or later on macOS or Linux. Install the tagged release using the Hermes plugin manager.
+The catalog command above is the shortest route. Both need stock Hermes Agent 0.23.6 or later on macOS or Linux. To install the tagged release from Git instead:
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
