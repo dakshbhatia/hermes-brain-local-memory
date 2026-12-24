@@ -27,7 +27,7 @@ The catalog command above is the shortest route. Both need stock Hermes Agent 0.
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.11 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.12 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
@@ -66,6 +66,8 @@ start a background service. The optional counts below use short-lived HTTPS
 requests. Hermes manages its own model connections.
 
 ## Usage counts
+
+New setups can share the client, setup source, OS family and counts for a first save, first recall after a prior save in that profile, and successful recalls on later UTC days including 1, 3, 7, 14 and 30. This requires an explicit choice. Set `BRAIN_TELEMETRY_DISABLED=1` before launch to stay private.
 
 Choose **Stop sharing usage counts** in the dashboard to stop reporting
 for this plugin in your OS account. The setting is independent of saving
