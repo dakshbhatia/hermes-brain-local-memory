@@ -51,6 +51,7 @@ def choose_counts(share):
         elif usage._claim(root, "guided-hermes"):
             usage._claim(root, "source-guided-hermes-unknown")
             usage._claim(root, "opted-in-hermes")
+            usage._claim(root, "system-guided-hermes")
     except (OSError, RuntimeError):
         pass
 

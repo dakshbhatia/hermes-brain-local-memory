@@ -143,7 +143,7 @@
           h("input",{type:"checkbox", checked:review.share_usage,
             onChange:e => setReview({...review, share_usage:e.target.checked})}),
           " Share Hermes usage counts with brain.new for this OS account (optional)",
-          h("small",{className:"block"},"New US personal setups only. Counts include setup, saves, hits and return days. No text or device ID. Hosting sees your IP. Stop anytime in Brain Local Memory.")),
+          h("small",{className:"block"},"New US personal setups only. Counts include setup source, OS family, saves, recalls and returns on days 1, 3, 7, 14 and 30. No text or device ID. Hosting sees your IP. Stop anytime in Brain Local Memory.")),
         h("div",{className:"flex gap-2 mt-3"},button(review.action === "approve_conversation" ? "Approve" : "Erase",() => act(review.action, review),{disabled:busy}),
           button("Cancel",() => setReview(""))), notice && h("p",{role:"status"},notice));
     }

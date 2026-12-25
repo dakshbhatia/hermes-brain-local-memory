@@ -141,9 +141,10 @@ class PersonalConversation(unittest.TestCase):
             with self.assertRaises(api.HTTPException):
                 api.change("approve_conversation", decision.model_copy(update={"profile":"wrong"}))
             send.assert_not_called()
-            with patch.object(api.usage, "_launch", side_effect=lambda fn, client, data: fn(client, data)):
+            with patch.object(api.usage, "_launch", side_effect=lambda fn, client, data: fn(client, data)), patch.object(api.usage, "_post", return_value=True) as post:
                 result = json.loads(api.change("approve_conversation", decision).body)
             self.assertTrue(result["sharing"])
+            self.assertEqual([args.args[0] for args in post.call_args_list], ["progress"])
             send.assert_called_once_with("hermes", "unknown")
             decision.generation = result["generation"]
             stopped = json.loads(api.change("stop_usage", decision).body)

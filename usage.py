@@ -302,11 +302,59 @@ def _deliver(client, steps):
             continue
 
 
-def report(client, event):
+def _progress_send(client, fields):
+    if _safe(_root() / "system-guided-hermes"):
+        _guided_post("progress", client, fields)
+
+
+def _progress(event, profile, now):
+    # Only a new disclosure and the owner's separate affirmative choice enable these counts.
+    import hashlib
+    import sys
+    root = _root()
+    if not guided("hermes") or not _safe(root / "system-guided-hermes"):
+        return
+    source = _flow_source("hermes", root)
+    if source not in SOURCES:
+        return
+    system = {"darwin": "mac", "linux": "linux", "win32": "windows"}.get(sys.platform, "other")
+    prefix = "progress-hermes-"
+
+    def count(step, receipt=None):
+        if _claim(root, prefix + step):
+            _launch(_progress_send, "hermes", ("hermes", f"{source}-{system}-{step}", receipt))
+
+    count("ready")
+    if event not in ("hit", "save") or profile is None:
+        return
+    count("start")
+    # Only the name of a local empty marker depends on the current profile.
+    saved = prefix + "saved-" + hashlib.sha256(os.fsencode(profile().resolve())).hexdigest()
+    if event == "save":
+        _claim(root, saved)
+        count("save")
+    elif _safe(root / saved):
+        receipt = root / (prefix + "accepted")
+        count("recall", receipt)
+        first = root / (prefix + "recall")
+        if _safe(first):
+            age = (now.date() - datetime.fromtimestamp(first.lstat().st_mtime, timezone.utc).date()).days
+            if age > 0:
+                count("later")
+            if age in (1, 3, 7, 14, 30) and _safe(receipt):
+                count("d" + str(age))
+
+
+
+def report(client, event, *, profile=None):
     """Accept only a fixed client and event. Never interrupt a local operation."""
     if lifecycle(client) and event in EVENTS + ("ready",):
         try:
-            return _measure(client, event, datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            result = _measure(client, event, now)
+            if client == "hermes":
+                _progress(event, profile, now)
+            return result
         except Exception:
             return None
     if enabled(client) and event in EVENTS:

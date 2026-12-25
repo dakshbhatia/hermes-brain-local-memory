@@ -1018,8 +1018,8 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
     if capture and __package__:
         from . import usage
         if cuts:
-            usage.report("hermes", "hit")
-        usage.report("hermes", "save")
+            usage.report("hermes", "hit", profile=lambda: plugin_data_dir(NAME))
+        usage.report("hermes", "save", profile=lambda: plugin_data_dir(NAME))
     context = ""
     if cuts:
         guidance = (
