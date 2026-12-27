@@ -335,6 +335,26 @@ class DispatchConsent(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 self.prompt(OWNER)
 
+    def test_an_unanswered_row_merged_with_the_current_prompt_preserves_a_known_route(self):
+        grant = self.approve()
+        current = self.prompt(OWNER)
+        history = [dict(role="user", _merged_turn_prefix="The sail was green.", _row_id=55,
+                        _absorbed_row_ids=[56], content="The sail was green.\n\n" + OWNER)]
+        event = self.event(current)
+        self.hooks["pre_api_request"](**event, retry_count=0, user_message=OWNER, conversation_history=history)
+        self.hooks["post_api_request"](**event, finish_reason="stop", assistant_content_chars=len(PLEDGE),
+                                       assistant_tool_call_count=0, response=result_body(PLEDGE, "stop", None))
+        history.append(dict(role="assistant", content=PLEDGE, finish_reason="stop"))
+        with self.assertLogs(plugin.__name__, level="WARNING"):
+            self.hooks["post_llm_call"](**{**current, "conversation_history": history,
+                                          "assistant_response": PLEDGE})
+        self.assertEqual(plugin.storage.status(), grant)
+        self.assertEqual(plugin.storage.status()["count"], 0)
+        next_turn = self.prompt(OWNER)
+        self.dispatch(next_turn, PLEDGE)
+        self.finish(next_turn, PLEDGE)
+        self.assertEqual(plugin.storage.status()["count"], 2)
+
     def test_known_route_lengths_errors_and_tool_summary_preserve_grant_but_never_capture(self):
         grant = self.approve()
         length = self.prompt(OWNER)

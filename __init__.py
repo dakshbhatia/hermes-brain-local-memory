@@ -381,6 +381,7 @@ class PendingTurn:
     can_replay: bool = False
     retryable: bool = False
     redirected: bytes | None = None
+    merged: bytes | None = None
     route: str | None = None
     request_id: str | None = None
     tool_round: bool = False
@@ -495,6 +496,18 @@ def register(ctx):
             reject(turn)
         return turn.rejected
 
+    def merged_prompt(row, text):
+        # Hermes can fold a previously unanswered message into this request. Its row no
+        # longer identifies the current submission. Never save it as the person's words.
+        prefix = row.get("_merged_turn_prefix")
+        absorbed = row.get("_absorbed_row_ids")
+        body = row.get("content")
+        return (row.get("role") == "user" and not row.get("platform_message_id")
+                and type(row.get("_row_id")) is int and isinstance(prefix, str) and bool(prefix)
+                and isinstance(absorbed, list) and bool(absorbed) and all(type(n) is int for n in absorbed)
+                and isinstance(body, str) and isinstance(text, str) and bool(text)
+                and body.startswith(prefix + "\n\n") and body.endswith("\n\n" + text))
+
     def pre_request(session_id="", platform="", turn_id="", api_request_id="", provider=None,
                     base_url=None, api_mode=None, api_call_count=None, retry_count=None,
                     user_message=None, conversation_history=None):
@@ -540,6 +553,10 @@ def register(ctx):
                     turn.hermes_row = next((m.get("_row_id") for m in reversed(conversation_history)
                         if isinstance(m, dict) and m.get("role") == "user"
                         and m.get("platform_message_id") == turn.native_id), None)
+                    if (conversation_history and isinstance(conversation_history[-1], dict)
+                            and merged_prompt(conversation_history[-1], user_message)
+                            and turn.user_digest == digest(user_message)):
+                        turn.merged = digest(conversation_history[-1]["content"])
                 state = storage.status()
                 if state["generation"] != turn.observation_generation:
                     reject(turn)
@@ -702,6 +719,14 @@ def register(ctx):
         users = [m for m in conversation_history or [] if isinstance(m, dict) and m.get("role") == "user"]
         root = next((i for i in reversed(range(len(users))) if users[i].get("platform_message_id") == turn.native_id), None)
         combined = message_text(user_message)
+        if (root is None and turn.merged and not turn.redirected and turn.attempts == 1
+                and users and merged_prompt(users[-1], combined)
+                and turn.user_digest == digest(combined) and turn.merged == digest(users[-1]["content"])
+                and final_text(conversation_history, None, assistant_response)
+                and digest(assistant_response) == turn.completed):
+            # The recipient and its final answer are known, only the row identity is lost.
+            missed()
+            return
         extra = []
         if root is not None and root < len(users) - 1:
             original = message_text(users[root].get("content"))
