@@ -29,7 +29,8 @@ In a new chat, ask “What did you say you’d do?” Open the cited Original in
 ## What's new in 0.4.14
 
 - Brain keeps the words you type with a picture, audio clip, video or file. It leaves out the attachment and Hermes's description.
-- A correction typed during an answer and the message before it are saved separately. A retry or edit replaces the message Hermes rewound.
+- A correction typed during an answer and the message before it are saved separately. An identical `/retry` replaces the old turn and its reply.
+- After an undo, rewind or edit in Hermes, Brain keeps the original and saves changed words separately, so choose **Erase this Original** to remove one message.
 - The first message after `/model` or `/reload-skills` is saved without Hermes's note on an approved route.
 - A first-time tip leaves memory on. If Brain skips a typed message, the Hermes log says so without quoting it.
 
@@ -59,7 +60,7 @@ Memory can ask for approval again after Hermes changes its settings file, `confi
 `onboarding.seen` when it compares settings. If new messages are missing, send one message,
 then approve again under **Add Brain**.
 
-Open **Brain Local Memory** to inspect a saved message, follow its citation to the original user question where available, or choose **Export Originals** to download the profile’s retained messages. **Erase this Original** removes one saved message and its replays. **Disable memory** stops capture and in-flight recall. **Erase local memory** followed by **Erase** removes Brain’s saved Originals and derived indexes for the whole profile. Hermes manages its own chat history and backups separately.
+Open **Brain Local Memory** to inspect a saved message, follow its citation to the original user question where available, or choose **Export Originals** to download the profile’s retained messages. **Erase this Original** removes one saved message and its replays. A saved reply that repeats your words can still come up in recall. **Disable memory** stops capture and in-flight recall. **Erase local memory** followed by **Erase** removes Brain’s saved Originals and derived indexes for the whole profile. Hermes manages its own chat history and backups separately.
 
 Only foreground personal CLI turns with matching host-issued session, message and sender identities qualify. Brain correlates the completed model attempt with the visible final reply. Attachments, background sessions, one-shot runs, intermediate drafts, hidden reasoning, tool results and text rejected by the secret scrubber are outside capture. Historical transcripts require a separate import.
 

@@ -135,6 +135,7 @@
       return h(Dialog,{title:"Erase this Original",cancel:()=>setReview("")},
         h("h2",null,"Erase Original ⟨B-"+review.original.id+"⟩ from Brain Local Memory?"),
         h("pre",{style:{whiteSpace:"pre-wrap"}},review.original.text),
+        h("p",null,"A saved reply that repeats your words can still come up in recall."),
         button("Erase",()=>act(review.action, review),{disabled:busy}),
         button("Cancel",()=>setReview("")),notice && h("p",{role:"status"},notice));
     }

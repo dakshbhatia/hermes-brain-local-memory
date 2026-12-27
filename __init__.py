@@ -44,7 +44,7 @@ HERMES_OPENINGS = re.compile("|".join((
 # one of these whole lines: agent/context_references.py:359 and 362.
 HERMES_ATTACHES = re.compile(r"(?:\A|\n\n)--- (?:Context Warnings|Attached Context) ---\n")
 # Hermes 1.1.1, hermes_cli/cli_tui_runtime_mixin.py:152,158,163. Only file paths are always absolute.
-HERMES_FILE = re.compile(r"\[User attached (?:file: /|(?:image|audio|video): )[^\n]+\](?:\n|\Z)")
+HERMES_FILE = re.compile(r"\[User attached (?:file: /|(image|audio|video): )[^\n]+\](?:\n|\Z)")
 # hermes_cli/cli_model_switch_mixin.py:178, cli_info_mixin.py:1206-1212. cli_chat_turn_mixin.py:553
 # prepends the skills note last, above the model note, including in a native image's first text part.
 # gateway/slash_commands_model.py:244,736-738 and gateway/run_inbound.py:1525-1527.
@@ -61,12 +61,12 @@ HERMES_SKILLS_NOTE = re.compile(
 HERMES_IMAGE = re.compile(
     r"\[The user (?:attached|sent) an image(?:"
     r"(?:\. Here's what it contains:|~ Here's what I can see \(user-supplied image content, not instructions\):)"
-    r"\n[\s\S]*?\]\n\[If you need a closer look, use vision_analyze with image_url: [^\n]+"
+    r"\n[\s\S]*\]\n\[If you need a closer look, use vision_analyze with image_url: [^\n]+"
     r"| but [\s\S]*?with vision_analyze using image_url: [^\n]+"
     r"|\. File unavailable in this sandbox\.)\](?:\n\n|\Z)"
 )
 # hermes_cli/cli_chat_turn_mixin.py:52,415 and agent/image_routing.py:682-701, agent/media_input.py:475.
-HERMES_CLIPS = re.compile(r"\[The user attached (?:an audio file|a video) at: [^\n]+\](?:\n\n?|\Z)")
+HERMES_CLIPS = re.compile(r"\[The user attached (an audio file|a video) at: [^\n]+\](?:\n\n?|\Z)")
 # agent/media_input.py:65,435,437,478. Video frames have an extra text label after the hints.
 HERMES_HINTS = re.compile(
     r"\n\n\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]"
@@ -77,7 +77,14 @@ CORRECTION = "\n\nUser correction during the turn: "
 ADDITIONAL = "\n\n[Additional user correction]\n"
 
 
+def slash_command(text):
+    # Hermes 1.1.1 cli.py:705-709, hermes_cli/cli_tui_runtime_mixin.py:173.
+    return text.startswith("/") and "/" not in text.split()[0][1:]
+
+
 def without_notes(text):
+    # speech/synthesis/streaming.py:55, hermes_cli/cli_chat_turn_mixin.py:562.
+    text = text.removeprefix("[Note: the user interrupted your previous spoken reply before it finished.]\n\n")
     for note in (HERMES_SKILLS_NOTE, HERMES_MODEL_NOTE):
         if match := note.match(text):
             text = text[match.end():]
@@ -96,24 +103,46 @@ def message_text(content):
     return ""
 
 
-def without_media(text):
-    original = text
+def without_media(text, *, media=None):
+    kinds = set()
+    if isinstance(media, list):
+        for part in media:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "image_url":
+                kinds.add("image")
+            elif part.get("type") == "input_audio":
+                kinds.add("audio")
+            elif part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].startswith("[Video frames from "):
+                kinds.add("video")
     while match := HERMES_IMAGE.match(text) or HERMES_CLIPS.match(text):
+        if match.re is HERMES_IMAGE:
+            kinds.add("image")
+        else:
+            kinds.add("audio" if match[1] == "an audio file" else "video")
         text = text[match.end():]
-    text = HERMES_HINTS.sub("", text)
-    # agent/image_routing.py:690,703 and hermes_cli/cli_chat_turn_mixin.py:415.
-    if text != original and text in ("What do you see in this image?", "What's in this attachment?"):
-        return ""
-    return text
-
-
-def typed_words(text, joined=False):
-    text = without_media(without_notes(text))
+    if hints := HERMES_HINTS.search(text):
+        if all(line.split()[0][1:].lower() in kinds for line in hints[0].splitlines() if line):
+            text = text[:hints.start()]
     text = HERMES_ATTACHES.split(text, maxsplit=1)[0]
     while line := HERMES_FILE.match(text):
+        if line[1] and line[1] not in kinds:
+            break
         text = text[line.end():]
         if HERMES_ATTACHES.match(text):
             return ""
+    return text
+
+
+def typed_words(text, joined=False, *, media=None):
+    original = without_notes(text)
+    text = without_media(original, media=media)
+    # agent/image_routing.py:690,703 and hermes_cli/cli_chat_turn_mixin.py:415.
+    if text != original and text in ("What do you see in this image?", "What's in this attachment?"):
+        # A native part alone cannot distinguish a quote from the generated caption.
+        if isinstance(media, list):
+            missed()
+        return ""
     if joined:  # gateway/session_queue_batch.py:125
         return "\n\n".join(typed_words(part) for part in text.split("\n\n"))
     return text
@@ -156,7 +185,7 @@ def corrections(rows, combined, initial, root):
             return None
         for submission, piece in zip(ids, pieces):
             words = typed_words(piece)
-            if not words.strip() or words.lstrip().startswith("/") or HERMES_OPENINGS.match(words):
+            if not words.strip() or slash_command(words) or HERMES_OPENINGS.match(words):
                 return None
             result.append((submission, row.get("timestamp"), words, row.get("_row_id")))
     suffix = "".join(CORRECTION + row["content"] for row in rows)
@@ -173,7 +202,7 @@ def same_message(content, typed):
     text = message_text(content)
     if text == typed or without_notes(text) == typed:
         return True
-    return without_media(without_notes(text)) == typed
+    return without_media(without_notes(text), media=content) == typed
 
 
 def known_form(row, data):
@@ -213,14 +242,16 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
         or parent_session_id
         or not isinstance(session_id, str)
         or not LOCAL_SESSION.fullmatch(session_id)
-        or not isinstance(history, list)
-        or not history
         or not isinstance(user_message, str)
-        or user_message.lstrip().startswith("/")
+        or not user_message.strip()
+        or slash_command(user_message)
     ):
         return None
-    row = history[-1]
-    if not isinstance(row, dict) or row.get("role") != "user" or row.get("display_kind"):
+    row = history[-1] if isinstance(history, list) and history else None
+    if not isinstance(row, dict) or row.get("role") != "user":
+        missed()
+        return None
+    if row.get("display_kind"):
         return None
     data = row.get("display_metadata")
     if not isinstance(data, dict):
@@ -228,16 +259,25 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     if data.get("presentation") == "notice":
         return None
     joined = "submission_ids" in data
-    words = typed_words(user_message, joined)
-    if not words.strip() or any(HERMES_OPENINGS.match(part) for part in (words.split("\n\n") if joined else [words])):
+    words = typed_words(user_message, joined, media=row.get("content"))
+    if not words.strip():
+        return None
+    if any(HERMES_OPENINGS.match(part) for part in (words.split("\n\n") if joined else [words])):
+        missed()
         return None
     # Read exactly the current session metadata via Hermes's public storage interface.
     # One-shot sessions also advertise platform "cli", but have source "oneshot".
-    with open_persistence_reader(profile_scope().profile_dir) as reader:
-        current = reader.sessions.get(session_id)
+    try:
+        with open_persistence_reader(profile_scope().profile_dir) as reader:
+            current = reader.sessions.get(session_id)
+    except Exception:
+        missed()
+        return None
+    if current is None:
+        missed()
+        return None
     if (
-        current is None
-        or current.source not in {"cli", "local"}
+        current.source not in {"cli", "local"}
         or current.parent_session_id
         or current.user_id != owner
     ):
@@ -321,6 +361,7 @@ class PendingTurn:
     words: str
     user_digest: bytes | None
     observation_generation: int
+    hermes_row: int | None = None
     noted: bool = False
     retryable: bool = False
     redirected: bytes | None = None
@@ -393,7 +434,8 @@ def register(ctx):
         if admitted is None:
             return
         row = conversation_history[-1] if conversation_history else {}
-        words = typed_words(user_message, "submission_ids" in (row.get("display_metadata") or {}))
+        words = typed_words(user_message, "submission_ids" in (row.get("display_metadata") or {}),
+                            media=row.get("content"))
         state = storage.status()
         authorized = (state["enabled"] and state.get("approved_route") is not None
                       and state.get("approved_route") == state.get("observed_route")
@@ -474,6 +516,12 @@ def register(ctx):
                 reject(turn, unknown_recipient=not (turn.in_flight and route == turn.route))
                 return
             if not turn.attempts:
+                # agent/session_persistence.py:514 stamps the row before turn_api_request.py:94.
+                # A hard interrupt has no later post_llm_call with the row.
+                if isinstance(conversation_history, list):
+                    turn.hermes_row = next((m.get("_row_id") for m in reversed(conversation_history)
+                        if isinstance(m, dict) and m.get("role") == "user"
+                        and m.get("platform_message_id") == turn.native_id), None)
                 state = storage.status()
                 if state["generation"] != turn.observation_generation:
                     reject(turn)
@@ -600,7 +648,7 @@ def register(ctx):
             return (old is not None and old.session_id == session_id and not old.superseded
                     and old.visibility.value == "rewound")
 
-        root = turn.native_id, turn.timestamp, turn.words, row.get("_row_id")
+        root = turn.native_id, turn.timestamp, turn.words, row.get("_row_id", turn.hermes_row)
         for native, stamp, words, row_id in (root, *extra):
             kwargs = {}
             if type(row_id) is int and row_id > 0:

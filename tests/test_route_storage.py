@@ -3,6 +3,8 @@ import importlib.util
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -36,6 +38,92 @@ class RouteStorage(unittest.TestCase):
         self.assertEqual(saved, generation)
         store.remember_reply(session, "turn", stamp, saved, answer, route=route)
         return store.source_id(session, "turn", "assistant")
+
+    def test_plugin_load_and_settings_with_only_base_dependencies(self):
+        # Start with no site packages or cached imports. Restrict discovery even on
+        # a developer machine with optional dependencies installed beside Hermes.
+        probe = r"""
+import importlib.util, sys
+from pathlib import Path
+
+class BaseOnly:
+    def find_spec(self, fullname, path, target=None):
+        allowed = {"persistence", "persistence_assembly", "plugins", "hermes_constants",
+                   "hermes_dir_acl", "hermes_cli", "sqlite_support", "hermes_yaml",
+                   "ruamel", "markdown_it", "mdurl", "brain_local"}
+        if fullname.split(".")[0] not in sys.stdlib_module_names | allowed:
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, BaseOnly())
+sys.path.extend(sys.argv[2:])
+spec = importlib.util.spec_from_file_location("brain_local", Path(sys.argv[1]) / "__init__.py")
+plugin = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = plugin
+spec.loader.exec_module(plugin)
+store = plugin.storage
+before = store._settings_digest(store._config_stamp())
+assert before is not None
+Path("config.yaml").write_text("model: fold\nonboarding: {seen: {tip: true}}\n")
+assert store._settings_digest(store._config_stamp()) == before
+Path("config.yaml").write_text('model: "off"\n')
+quoted = store._settings_digest(store._config_stamp())
+Path("config.yaml").write_text("model: off\n")
+assert quoted is not None and store._settings_digest(store._config_stamp()) != quoted
+Path("config.yaml").write_text("model: [broken\n")
+assert store._settings_digest(store._config_stamp()) is None
+"""
+        profile = Path(os.environ["HERMES_HOME"])
+        (profile / "config.yaml").write_text("model: fold\n")
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", probe, str(ROOT), *sys.path],
+                                cwd=profile, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_only_exact_rewound_words_replace_one_saved_turn(self):
+        gen = self.approve(A)
+
+        def turn(i, words, rewound):
+            stamp = time.time()
+            store.remember_turn("s", str(i), stamp, words, route=A, expected_generation=gen,
+                                hermes_row=i, rewound=rewound)
+            answer = "tealquux" if i == 3 else f"Reply {i}."
+            store.remember_reply("s", str(i), stamp, gen, answer, route=A)
+
+        turn(1, "Fold one.", lambda _: False)
+        turn(3, "Fold two.", lambda _: False)
+        turn(5, "Fold three.", lambda _: False)
+        turn(7, "Fold two. ", {3, 5}.__contains__)  # a trailing space is a change
+        self.assertEqual(store.status()["count"], 8)
+        self.addCleanup(store.private_db().close)
+        turn(9, "Fold two.", {3, 5, 7}.__contains__)
+        self.assertEqual([r["text"] for r in store.export_originals()], [
+            "Fold one.", "Reply 1.", "Fold three.", "Reply 5.", "Fold two. ", "Reply 7.", "Fold two.", "Reply 9."])
+        for f in store.plugin_data_dir(store.NAME).rglob("*"):
+            if f.is_file():
+                self.assertNotIn(b"tealquux", f.read_bytes(), f.name)
+
+        def busy(_):
+            raise RuntimeError("Busy")
+
+        turn(11, "Fold two.", busy)
+        turn(13, "Fold two.", lambda _: False)
+        self.assertEqual(store.status()["count"], 12)
+
+    def test_erased_word_absent_from_fts_and_all_plugin_files(self):
+        gen = self.approve(A)
+        token = "zanzibarquux"
+        ref = self.save("one", "First fold.", "Cobalt " + token + ".", A, gen)
+        self.save("two", "Second fold.", "Gold sail.", A, gen)
+        folder = store.plugin_data_dir(store.NAME)
+        # Keep a second connection open so SQLite cannot remove the WAL on last close.
+        other = store.private_db()
+        self.addCleanup(other.close)
+        self.assertTrue(any(token.encode() in f.read_bytes() for f in folder.rglob("*") if f.is_file()))
+        store.change("erase_one", gen, ref=ref)
+        self.assertEqual(other.execute("SELECT count(*) FROM memory_search_data WHERE instr(block, ?)",
+                                       (token.encode(),)).fetchone()[0], 0)
+        for f in folder.rglob("*"):
+            if f.is_file():
+                self.assertNotIn(token.encode(), f.read_bytes(), f.name)
 
     def test_voice_backfill_work_scales_with_the_pending_history(self):
         self.approve(A)

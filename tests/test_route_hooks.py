@@ -364,9 +364,12 @@ class DispatchConsent(unittest.TestCase):
         sid, owner = "local-" + "a" * 64, f"uid:{os.getuid()}"
         session = SimpleNamespace(source="cli", user_id=owner, parent_session_id=None,
                                   origin=dict(platform="local", chat_type="dm", user_id=owner, chat_id=sid))
-        reader = SimpleNamespace(sessions={sid: session}, messages=SimpleNamespace(
-            message_storage_state=lambda rid: SimpleNamespace(session_id=sid, superseded=False,
-                visibility=SimpleNamespace(value="rewound" if rid == prior else "active"))))
+        def row_state(rid):
+            if isinstance(prior, Exception):
+                raise prior
+            return SimpleNamespace(session_id=sid, superseded=False,
+                visibility=SimpleNamespace(value="rewound" if rid == prior else "active"))
+        reader = SimpleNamespace(sessions={sid: session}, messages=SimpleNamespace(message_storage_state=row_state))
         meta = dict(submission_id=uuid4().hex, gateway_input_owner="735a7251-500e-54f6-b581-0ee03013f48f")
         meta.update(marks or {})
         row = dict(role="user", content=words if content is None else content, timestamp=time.time(),
@@ -431,6 +434,19 @@ class DispatchConsent(unittest.TestCase):
         self.assertEqual(self.human(), [text] * 3)
         self.assertNotRegex(str(plugin.storage.export_originals()), "drawing|png|SU5LRg")
 
+    def test_clean_typed_caption_can_quote_the_default(self):
+        self.approve()
+        prompt = "What do you see in this image?"
+        parts = [dict(type="text", text=prompt + "\n\n[Image attached at: /fold/x.png]"),
+                 dict(type="image_url", image_url={"url": "data:image/png;base64,SU5LRg=="})]
+        self.live(prompt, content=parts)
+        # With just the native submission, a typed quote and the default
+        # caption look identical. Report the omission without quoting either.
+        with self.assertLogs() as logs:
+            self.live(parts, row_id=3)
+        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
+        self.assertEqual(self.human(), [prompt])
+
     def test_busy_redirect_and_queue_save_separate_messages_once(self):
         self.approve()
         self.live("Green sail.", redirect="Gold sail.")
@@ -449,7 +465,7 @@ class DispatchConsent(unittest.TestCase):
         self.assertEqual(self.human(), ["Cut short.", "Next fold."])
         self.assertEqual(plugin.storage.status()["count"], 3)
 
-    def test_retry_or_edit_replaces_only_rewound_row(self):
+    def test_only_exact_retry_replaces_rewound_turn(self):
         self.approve()
         first = self.live("Ordinary fold.")
         copy = plugin.storage.original(plugin.storage.source_id("local-" + "a"*64, first["platform_message_id"], "human"))
@@ -457,10 +473,39 @@ class DispatchConsent(unittest.TestCase):
         self.live("Ordinary fold.", row_id=5, history=[first], prior=3, reply="New answer.")
         self.assertEqual(self.human(), ["Ordinary fold."] * 2)
         self.live("Changed fold.", row_id=7, history=[first], prior=5, reply="Last answer.")
-        self.assertEqual(self.human(), ["Ordinary fold.", "Changed fold."])
+        self.assertEqual(self.human(), ["Ordinary fold.", "Ordinary fold.", "Changed fold."])
         self.assertEqual(plugin.storage.original(copy["id"]), copy)
-        self.assertEqual(plugin.storage.status()["count"], 4)
-        self.assertNotIn("New answer.", str(plugin.storage.export_originals()))
+        self.assertEqual(plugin.storage.status()["count"], 6)
+        self.assertIn("New answer.", str(plugin.storage.export_originals()))
+
+    def test_retry_after_interrupt_and_unreadable_history(self):
+        self.approve()
+        self.live("Cut short.", interrupted=True)
+        self.live("Cut short.", prior=1, row_id=3)
+        self.assertEqual(self.human(), ["Cut short."])
+        self.live("Cut short.", prior=RuntimeError("locked"), row_id=5)
+        self.assertEqual(self.human(), ["Cut short."] * 2)
+        self.live("Changed.", prior=5, row_id=7)
+        self.assertEqual(self.human(), ["Cut short."] * 2 + ["Changed."])
+
+    def test_plain_labels_and_paths_keep_exact_bytes(self):
+        self.approve()
+        messages = ["/srv/pier/notes says the pier is green, keep that.", "[User attached image: 風]",
+                    "First.\n\n[Image attached: sketch of the north pier]",
+                    "Second.\n\n[Audio attached: wind]\n[Video attached at: dock]"]
+        for index, line in enumerate(messages):
+            self.live(line, row_id=index*2+1)
+        self.live("/model small", row_id=11)
+        self.assertEqual([m.encode() for m in self.human()], [m.encode() for m in messages])
+
+    def test_erasing_a_question_keeps_its_reply_and_warns(self):
+        self.approve()
+        row = self.live("Fold gold.", reply="Fold gold. Then blue.")
+        ref = plugin.storage.source_id("local-" + "a"*64, row["platform_message_id"], "human")
+        plugin.storage.change("erase_one", plugin.storage.status()["generation"], ref=ref)
+        self.assertEqual([m["text"] for m in plugin.storage.export_originals()], ["Fold gold. Then blue."])
+        for name in ("dashboard/index.js", "README.md"):
+            self.assertIn("A saved reply that repeats your words can still come up in recall.", (ROOT/name).read_text())
 
     def test_skills_reload_and_model_notes_keep_exact_bytes(self):
         self.approve()
@@ -468,9 +513,10 @@ class DispatchConsent(unittest.TestCase):
         note = ("[USER INITIATED SKILLS RELOAD:\n\nAdded Skills:\n    - folds: paper\n\nRemoved Skills:\n"
                 "    - ink\n\nUse skills_list to see the updated catalog.]\n\n")
         model = "[Note: model was just switched from x to y via z. Adjust your self-identification accordingly.]\n\n"
-        for i, prefix in enumerate(("", note, model, note + model)):
+        speech = "[Note: the user interrupted your previous spoken reply before it finished.]\n\n"
+        for i, prefix in enumerate(("", note, model, note + model, speech, speech + note + model)):
             self.live(text, content=prefix + text, row_id=2*i+1)
-        self.assertEqual([m.encode() for m in self.human()], [text.encode()] * 4)
+        self.assertEqual([m.encode() for m in self.human()], [text.encode()] * 6)
 
     def test_skipped_typed_turn_logs_no_words(self):
         self.approve()
@@ -504,5 +550,5 @@ class DispatchConsent(unittest.TestCase):
     def test_retry_of_a_redirect_replaces_the_correction_only(self):
         self.approve()
         self.live("Green sail.", redirect="Gold sail.")
-        self.live("Blue sail.", row_id=5, prior=3)
-        self.assertEqual(self.human(), ["Green sail.", "Blue sail."])
+        self.live("Gold sail.", row_id=5, prior=3)
+        self.assertEqual(self.human(), ["Green sail.", "Gold sail."])

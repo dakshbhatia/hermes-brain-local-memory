@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-import yaml
+import hermes_yaml
 from plugins.plugin_storage import plugin_data_dir, plugin_db
+from ruamel.yaml.error import YAMLError
 
 if __package__:
     from .direct_voice import recorded_voice
@@ -83,7 +84,7 @@ def _settings_digest(stamp):
         config = {}
         if stamp != "absent":
             path = plugin_data_dir(NAME).parents[1] / "config.yaml"
-            config = yaml.safe_load(path.read_bytes())
+            config = hermes_yaml.safe_load(path.read_bytes())
             if _config_stamp() != stamp:
                 return None
             if config is None:
@@ -96,8 +97,8 @@ def _settings_digest(stamp):
             config["onboarding"] = {k: v for k, v in onboarding.items() if k != "seen"}
             if not config["onboarding"]:
                 del config["onboarding"]
-        return hashlib.sha256(yaml.safe_dump(config, sort_keys=True).encode()).hexdigest()
-    except (OSError, ValueError, TypeError, yaml.YAMLError, RecursionError):
+        return hashlib.sha256(hermes_yaml.safe_dump(config, sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError, TypeError, YAMLError, RecursionError):
         return None
 
 
@@ -377,13 +378,21 @@ def observe_route(route, *, expected_generation=None):
         return summary(db)
 
 
-def _erase_original(db, ref):
-    rows = db.execute("SELECT rowid,text FROM memories WHERE id=? OR replay_of=?", (ref, ref)).fetchall()
-    if not rows:
-        raise ValueError("Original unavailable")
-    db.executemany("INSERT INTO memory_search(memory_search,rowid,text) VALUES('delete',?,?)", rows)
-    db.execute("DELETE FROM alfred_sources WHERE id=?", (ref,))
-    db.execute("DELETE FROM memories WHERE id=? OR replay_of=?", (ref, ref))
+def _erase_originals(db, *refs):
+    for ref in refs:
+        rows = db.execute("SELECT rowid,text FROM memories WHERE id=? OR replay_of=?", (ref, ref)).fetchall()
+        if not rows:
+            raise ValueError("Original unavailable")
+        db.executemany("INSERT INTO memory_search(memory_search,rowid,text) VALUES('delete',?,?)", rows)
+        db.execute("DELETE FROM alfred_sources WHERE id=?", (ref,))
+        db.execute("DELETE FROM memories WHERE id=? OR replay_of=?", (ref, ref))
+    # FTS5 deletion alone retains the words in old segments and deletion markers.
+    db.execute("INSERT INTO memory_search(memory_search) VALUES('optimize')")
+
+
+def _truncate_wal():
+    with closing(private_db()) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def change(action, generation, *, reviewed_route=None, ref=None):
@@ -399,7 +408,7 @@ def change(action, generation, *, reviewed_route=None, ref=None):
         if action == "erase_one" or ref is not None:
             if action != "erase_one" or not isinstance(ref, str) or not REF.fullmatch(ref):
                 raise ValueError("Invalid Original")
-            _erase_original(db, ref)
+            _erase_originals(db, ref)
             db.execute("UPDATE consent SET generation=generation+1 WHERE id=1")
             db.execute("UPDATE alfred_grants SET generation=generation+1 WHERE generation=?", (generation,))
         elif action == "erase":
@@ -418,8 +427,7 @@ def change(action, generation, *, reviewed_route=None, ref=None):
             )
         result = summary(db)
     if action in {"erase", "erase_one"}:
-        with closing(private_db()) as db:
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _truncate_wal()
     return result
 
 
@@ -993,6 +1001,7 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
     terms = words(text)
     promises = bool(PROMISE_QUESTION.search(text))
     cuts = []
+    replaced = False
     with database() as db:
         enabled, since, generation, assistant_since = db.execute(
             "SELECT enabled,since,generation,assistant_since FROM consent WHERE id=1"
@@ -1084,19 +1093,24 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
         if capture and not save_message(db, key, session, timestamp, text, "human", route=route):
             return "", None
         if capture and type(hermes_row) is int and hermes_row > 0:
-            # A rewind gives the resend a new ID. Only replace the last confirmed turn on this
-            # route, never a repeat in a live transcript, a compacted row or a legacy Original.
+            # An edit gets a fresh ID. Only a byte-identical resend of a known
+            # rewound prompt can retire that prompt and its own answer.
             previous = db.execute("""SELECT id,hermes_row FROM memories WHERE session_id=?
-                AND capture_route=? AND hermes_row IS NOT NULL ORDER BY hermes_row DESC LIMIT 1""",
-                (session, route)).fetchone()
-            if (previous and previous[0] != key and previous[1] < hermes_row
-                    and rewound and rewound(previous[1])):
-                replies = db.execute("SELECT id FROM memories WHERE owner_source=? AND capture_route=?",
+                AND capture_route=? AND text=? AND hermes_row IS NOT NULL ORDER BY hermes_row DESC LIMIT 1""",
+                (session, route, text)).fetchone()
+            if previous and previous[0] != key and previous[1] < hermes_row and rewound:
+                try:
+                    replaced = rewound(previous[1]) is True
+                except Exception:
+                    # A busy or unavailable Hermes store is not evidence of a rewind.
+                    replaced = False
+            if replaced:
+                answers = db.execute("SELECT id FROM memories WHERE owner_source=? AND capture_route=?",
                                      (previous[0], route)).fetchall()
-                for (ref,) in replies:
-                    _erase_original(db, ref)
-                _erase_original(db, previous[0])
+                _erase_originals(db, *(ref for (ref,) in answers), previous[0])
             db.execute("UPDATE memories SET hermes_row=? WHERE id=? AND hermes_row IS NULL", (hermes_row, key))
+    if replaced:
+        _truncate_wal()
     if capture and __package__:
         from . import usage
         if cuts:

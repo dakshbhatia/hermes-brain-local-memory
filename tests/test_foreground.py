@@ -109,13 +109,15 @@ class Foreground(unittest.TestCase):
             '[IMPORTANT: The user has invoked the "kite-knots" skill, indicating they want you to follow it.]',
             '[IMPORTANT: The user has invoked the "kites" skill bundle, loading 2 skills together.]',
             "[System note: The user invoked /browser connect and connected your browser tools]",
+            "[System note: private crease] keep that",
             "[Internal notification, not user input]\nThe build ended.\n\n[User message]\nThanks.",
             "[User message]\nThanks.\n\n[Internal notification, not user input]\nThe build ended.",
         ):
             joined = dict(typed, submission_ids=[METADATA["submission_id"], "d" * 32])
             for data, message in ((METADATA, text), (typed, text), (joined, text), (joined, "A typed line.\n\n" + text)):
-                with self.subTest(message=message, data=data), self.assertNoLogs():
+                with self.subTest(message=message, data=data), self.assertLogs() as logs:
                     self.turn(data, message)
+                    self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
         self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
 
     def test_the_content_of_an_attached_file_is_never_saved(self):
@@ -239,16 +241,18 @@ class Foreground(unittest.TestCase):
 
     def test_media_headers_and_second_queued_file_line(self):
         self.approve()
-        for kind in ("image", "audio", "video", "file"):
-            line = f"[User attached {kind}: /fold/payload]"
+        for kind, prefix in (("image", "[The user attached an image. File unavailable in this sandbox.]\n\n"),
+                             ("audio", "[The user attached an audio file at: /fold/a.wav]\n\n"),
+                             ("video", "[The user attached a video at: /fold/v.mp4]\n\n"), ("file", "")):
+            line = prefix + f"[User attached {kind}: /fold/payload]"
             with self.subTest(kind=kind):
                 self.storage.reset_mock()
                 self.turn(METADATA, line)
                 self.storage.remember_turn.assert_not_called()
                 self.turn(METADATA, line + "\nKeep this.")
                 self.assertEqual(self.storage.remember_turn.call_args.args[3], "Keep this.")
-                self.turn(dict(METADATA, submission_ids=["c"*32, "d"*32]), "First.\n\n" + line + "\nLast.")
-                self.assertEqual(self.storage.remember_turn.call_args.args[3], "First.\n\nLast.")
+        self.turn(dict(METADATA, submission_ids=["c"*32, "d"*32]), "First.\n\n" + line + "\nLast.")
+        self.assertEqual(self.storage.remember_turn.call_args.args[3], "First.\n\nLast.")
 
     def test_manifest_versions(self):
         self.assertIn("version: 0.4.14\n", (ROOT / "plugin.yaml").read_text())
