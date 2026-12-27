@@ -538,18 +538,34 @@ class DispatchConsent(unittest.TestCase):
         self.assertEqual(self.human(), ["Cut short.", "Next fold."])
         self.assertEqual(plugin.storage.status()["count"], 3)
 
-    def test_picture_undo_in_resumed_cli_is_a_retry(self):
+    def test_pasted_screenshot_transcripts_survive_an_unrelated_undo(self):
+        self.approve()
+        caption = "Log excerpt"
+        pasted = caption + "\n\n[Image attached at: /tmp/a.png]\n[screenshot]"
+        self.live(pasted)
+        self.live(caption, row_id=3)
+        self.live(pasted, row_id=5, prior=3)
+        self.live("Different caption.", row_id=7)
+        self.live(pasted, row_id=9, prior=7)
+        self.assertEqual(self.human(), [pasted, caption, pasted, "Different caption.", pasted])
+
+    def test_after_photo_undo_a_text_row_keeps_its_entire_suffix(self):
         self.approve()
         caption = "风筝的尾巴是丝绸。"
         shown = caption + "\n\n[Image attached at: /fold/kite.png]"
         parts = [dict(type="text", text=shown), dict(type="image_url", image_url={"url": "data:,"})]
         self.live(caption, content=parts)
-        self.live(shown + "\n[screenshot]", row_id=3, prior=1, reply="Fresh answer.")
         self.assertEqual(self.human(), [caption])
-        self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
         self.assertNotIn("/fold/", str(plugin.storage.export_originals()))
-        self.live(shown, row_id=5)
-        self.assertEqual(self.human(), [caption, shown])
+        previous = 1
+        expected = [caption]
+        for suffix in ("kite.png]\n[screenshot]", "other.png]\n[screenshot]", "other.png]", "kite.png]"):
+            flat = caption + "\n\n[Image attached at: /fold/" + suffix
+            self.live(flat, row_id=previous + 2, prior=previous, reply="Fresh answer.")
+            expected.append(flat)
+            self.assertEqual(self.human(), expected)
+            previous += 2
+        self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
 
     def test_only_exact_retry_replaces_rewound_turn(self):
         self.approve()

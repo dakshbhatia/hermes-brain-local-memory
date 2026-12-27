@@ -28,7 +28,7 @@ In a new chat, ask “What did you say you’d do?” Open the cited Original in
 
 ## What's new in 0.4.14
 
-- Brain keeps the words you type with a picture, audio clip, video or file. It leaves out the attachment and Hermes's description.
+- Brain keeps the words you type with a picture, audio clip, video or file. It leaves out the attachment and Hermes's description. After undo, Hermes can put the picture path and screenshot marker back as plain text. If you send that text, Brain saves it as a new message, including the path.
 - A correction typed during an answer and the message before it are saved separately. If Hermes takes back your last saved message and you resend the same words immediately, Brain replaces that turn and its reply.
 - After an undo, rewind or edit in Hermes, Brain keeps the original and saves changed words separately, so choose **Erase this Original** to remove one message.
 - The first message after `/model` or `/reload-skills` is saved without Hermes's note on an approved route.
