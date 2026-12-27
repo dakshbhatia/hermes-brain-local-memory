@@ -1047,21 +1047,20 @@ def _letter_candidates(db, request, session, scope, others):
 
     population = max(visible - len(copies), 16)
     rarity = {part: math.log1p((population - n + 0.5) / (n + 0.5)) for part, n in count.items()}
-    # Require a piece at least half as rare as the rarest match (brain_local._hermes).
-    # For the same evidence prefer the latest value, even in a much longer Original.
+    # A single unusual overlap can be incidental. Keep the strongest coverage
+    # even when every part of the subject is common in this person's history.
+    # Count pairs separately from their individual characters.
     bar = (population + 1) * (min(count.values(), default=0) + 0.5)
     weighted = []
     for rowid, found, named, captured in matches:
-        if not named and (min(count[p] for p in found) + 0.5) ** 2 > bar:
+        coverage = sum(len(part) > 1 for part in found)
+        if not named and coverage < 2 and (min(count[p] for p in found) + 0.5) ** 2 > bar:
             continue
-        weighted.append((named, sum(rarity[p] for p in found), captured, rowid, found))
-    # A partial match shouldn't fill a spare place with an unrelated Original.
-    # Keep room for the latest strong match when older values repeat.
-    cutoff = max((score for _, score, _, _, _ in weighted), default=0) / 3
-    kept = [row for row in weighted if row[0] or row[1] >= cutoff]
-    newest = max(((named, at, rowid) for named, _, at, rowid, _ in kept), default=None)
-    ranked = [((named, (named, at, rowid) == newest, score), at, rowid, found)
-              for named, score, at, rowid, found in kept]
+        weighted.append((named, coverage, sum(rarity[p] for p in found), captured, rowid, found))
+    cutoff = max((row[2] for row in weighted), default=0) / 3
+    ranked = [((named, coverage, score), at, rowid, found)
+              for named, coverage, score, at, rowid, found in weighted
+              if named or coverage >= 2 or score >= cutoff]
     result = {rowid: (score, found) for score, _, rowid, found in sorted(ranked, reverse=True)[:48]}
     for _, rowid, found in sorted(copies, reverse=True)[:3]:
         result[rowid] = (None, found)
