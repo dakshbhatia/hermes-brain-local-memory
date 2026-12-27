@@ -339,9 +339,22 @@ def summary(db):
     }
 
 
-def status():
+def _last_matching_prompt(db, session, route, text, *, exclude=None):
+    # Compare only the last prompt saved in this chat, even if it lacked a
+    # Hermes row number. A later return to older words is a new message.
+    return db.execute("""SELECT id,hermes_row FROM memories
+        WHERE rowid=(SELECT max(rowid) FROM memories WHERE session_id=? AND speaker='human' AND id IS NOT ?)
+        AND capture_route=? AND text=?""", (session, exclude, route, text)).fetchone()
+
+
+def status(*, session=None, words=None):
     with database() as db:
-        return summary(db)
+        state = summary(db)
+        if session and words and state["enabled"]:
+            prior = _last_matching_prompt(db, session, state["approved_route"], words)
+            if prior:
+                state["prior_ref"] = prior[0]
+        return state
 
 
 def _valid_route(route):
@@ -408,9 +421,9 @@ def change(action, generation, *, reviewed_route=None, ref=None):
         if action == "erase_one" or ref is not None:
             if action != "erase_one" or not isinstance(ref, str) or not REF.fullmatch(ref):
                 raise ValueError("Invalid Original")
+            # The ref guards a repeated press. Removing one record does not
+            # revoke the profile grant held by other turns already in flight.
             _erase_originals(db, ref)
-            db.execute("UPDATE consent SET generation=generation+1 WHERE id=1")
-            db.execute("UPDATE alfred_grants SET generation=generation+1 WHERE generation=?", (generation,))
         elif action == "erase":
             db.execute("INSERT INTO memory_search(memory_search) VALUES('delete-all')")
             db.execute("DELETE FROM promise_witness")
@@ -980,9 +993,10 @@ def remember(session, native_id, timestamp, text, *, route=None, expected_genera
 
 
 def remember_turn(session, native_id, timestamp, text, *, offered=None, route=None, expected_generation=None,
-                  hermes_row=None, rewound=None):
+                  hermes_row=None, rewound=None, prior_ref=None):
     return _turn(session, native_id, timestamp, text, offered=offered, route=route,
-                 expected_generation=expected_generation, capture=True, hermes_row=hermes_row, rewound=rewound)
+                 expected_generation=expected_generation, capture=True, hermes_row=hermes_row, rewound=rewound,
+                 prior_ref=prior_ref)
 
 
 def source_refs(session, native_id, timestamp, text, *, route=None, expected_generation=None):
@@ -994,7 +1008,7 @@ def source_refs(session, native_id, timestamp, text, *, route=None, expected_gen
 
 
 def _turn(session, native_id, timestamp, text, *, offered, route, expected_generation, capture,
-          hermes_row=None, rewound=None):
+          hermes_row=None, rewound=None, prior_ref=None):
     if BRAIN_CREDENTIAL.search(text):
         return "", None
     key = source_id(session, native_id, "human")
@@ -1008,6 +1022,10 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
         ).fetchone()
         if not _route_granted(db, route, expected_generation) or timestamp < since:
             return "", None
+        # An erase during a retry wins. Check in the same write transaction as
+        # the insert. A later resubmission starts without the erased reference.
+        if prior_ref and not db.execute("SELECT 1 FROM memories WHERE id=?", (prior_ref,)).fetchone():
+            return None
         replies = assistant_since is not None and timestamp >= assistant_since
         human_question = HUMAN_QUESTION.search(text)
         assistant_question = ASSISTANT_QUESTION.search(text)
@@ -1093,12 +1111,8 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
         if capture and not save_message(db, key, session, timestamp, text, "human", route=route):
             return "", None
         if capture and type(hermes_row) is int and hermes_row > 0:
-            # An edit gets a fresh ID. Only a byte-identical resend of a known
-            # rewound prompt can retire that prompt and its own answer.
-            previous = db.execute("""SELECT id,hermes_row FROM memories WHERE session_id=?
-                AND capture_route=? AND text=? AND hermes_row IS NOT NULL ORDER BY hermes_row DESC LIMIT 1""",
-                (session, route, text)).fetchone()
-            if previous and previous[0] != key and previous[1] < hermes_row and rewound:
+            previous = _last_matching_prompt(db, session, route, text, exclude=key)
+            if previous and previous[1] is not None and previous[1] < hermes_row and rewound:
                 try:
                     replaced = rewound(previous[1]) is True
                 except Exception:

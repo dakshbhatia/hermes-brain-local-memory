@@ -29,7 +29,7 @@ In a new chat, ask “What did you say you’d do?” Open the cited Original in
 ## What's new in 0.4.14
 
 - Brain keeps the words you type with a picture, audio clip, video or file. It leaves out the attachment and Hermes's description.
-- A correction typed during an answer and the message before it are saved separately. An identical `/retry` replaces the old turn and its reply.
+- A correction typed during an answer and the message before it are saved separately. If Hermes takes back your last saved message and you resend the same words immediately, Brain replaces that turn and its reply.
 - After an undo, rewind or edit in Hermes, Brain keeps the original and saves changed words separately, so choose **Erase this Original** to remove one message.
 - The first message after `/model` or `/reload-skills` is saved without Hermes's note on an approved route.
 - A first-time tip leaves memory on. If Brain skips a typed message, the Hermes log says so without quoting it.
@@ -43,6 +43,8 @@ counts. Leave it blank to keep them private. Both choices give you the same feat
 [What gets counted](#usage-counts)
 
 ## Add Brain
+
+In a brand-new profile, give Hermes a few minutes to finish adding its own plugins before you approve memory, or Brain may ask again.
 
 1. Start a personal Hermes terminal chat and say **Give yourself memory for our next chat**. If Hermes calls Brain's setup tool, it directs you to the dashboard. A completed foreground model reply gives Brain a provider and endpoint to show you. This first exchange stays outside the archive.
 2. In the dashboard for that profile, click **Add Brain**, review the provider, endpoint and transport, then choose **Approve**. The dashboard asks you to send a terminal message first if Hermes has yet to identify a supported route.

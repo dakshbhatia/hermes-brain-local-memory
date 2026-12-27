@@ -178,6 +178,74 @@ class DispatchConsent(unittest.TestCase):
         self.assertIsNone(plugin.storage.original(ref))
         self.assertEqual(plugin.storage.status()["count"], 0)
 
+    def test_erase_one_during_answers_keeps_both_running_chats(self):
+        state = self.approve()
+        old = self.prompt("The safe opens with zanzibar.")
+        self.dispatch(old, "Noted.")
+        self.finish(old, "Noted.")
+        ref = plugin.storage.source_id(old["session_id"], old["conversation_history"][0]["platform_message_id"], "human")
+        turns = [(self.prompt("Order twelve ropes.", old["session_id"]), "Twelve."),
+                 (self.prompt("The buoy is amber."), "Amber.")]
+        for turn, _ in turns:
+            self.hooks["pre_api_request"](**self.event(turn), retry_count=0)
+        plugin.storage.change("erase_one", state["generation"], ref=ref)
+        for turn, reply in turns:
+            self.hooks["post_api_request"](**self.event(turn), finish_reason="stop",
+                                            assistant_content_chars=len(reply), assistant_tool_call_count=0,
+                                            response=result_body(reply))
+            self.finish(turn, reply)
+        self.assertIsNone(plugin.storage.original(ref))
+        self.assertEqual([r["text"] for r in plugin.storage.export_originals()],
+                         ["Noted.", "Order twelve ropes.", "The buoy is amber.", "Twelve.", "Amber."])
+
+    def test_erase_one_during_retry_keeps_the_erased_words_out(self):
+        state = self.approve()
+        words = "Tie the violet pennant."
+        old = self.prompt(words)
+        old["conversation_history"][0]["_row_id"] = 1
+        self.dispatch(old, "Tied.")
+        self.finish(old, "Tied.")
+        sid = old["session_id"]
+        ref = plugin.storage.source_id(sid, old["conversation_history"][0]["platform_message_id"], "human")
+        retry = self.prompt(words, sid)
+        retry["conversation_history"][0]["_row_id"] = 3
+        self.hooks["pre_api_request"](**self.event(retry), retry_count=0)
+        plugin.storage.change("erase_one", state["generation"], ref=ref)
+        self.hooks["post_api_request"](**self.event(retry), finish_reason="stop",
+                                        assistant_content_chars=6, assistant_tool_call_count=0,
+                                        response=result_body("Again."))
+        with self.assertLogs(plugin.__name__) as logs:
+            self.finish(retry, "Again.")
+        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
+        self.assertEqual([r["text"] for r in plugin.storage.export_originals()], ["Tied."])
+        # An explicit resubmission after erasure is a fresh message.
+        fresh = self.prompt(words, sid)
+        self.dispatch(fresh, "Done.")
+        self.finish(fresh, "Done.")
+        self.assertEqual(self.human(), [words])
+
+    def test_erase_one_at_user_only_retry_save_checks_inside_the_write(self):
+        state = self.approve()
+        state = plugin.storage.change("approve", state["generation"], reviewed_route=state["observed_route"])
+        words = "Bind the indigo sail."
+        old = self.prompt(words)
+        self.dispatch(old, "Bound.")
+        self.finish(old, "Bound.")
+        sid = old["session_id"]
+        ref = plugin.storage.source_id(sid, old["conversation_history"][0]["platform_message_id"], "human")
+        retry = self.prompt(words, sid)
+        self.dispatch(retry, "Again.")
+        save = plugin.storage.remember_turn
+
+        def erase_before_save(*args, **kwargs):
+            plugin.storage.change("erase_one", state["generation"], ref=ref)
+            return save(*args, **kwargs)
+
+        with patch.object(plugin.storage, "remember_turn", erase_before_save), self.assertLogs(plugin.__name__) as logs:
+            self.finish(retry, "Again.")
+        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
+        self.assertEqual(self.human(), [])
+
     def test_untrusted_turn_cannot_change_approved_recipient_or_call_setup_with_authority(self):
         self.approve()
         before = plugin.storage.status()
@@ -358,7 +426,7 @@ class DispatchConsent(unittest.TestCase):
             self.assertIsNone(plugin.completed_text(body, reason, count, tool_count))
 
     def live(self, words, *, content=None, marks=None, row_id=1, history=(), prior=None,
-             redirect=None, named=True, same_route=True, interrupted=False, rejected=False, reply="Fold once."):
+             redirect=None, named=True, same_route=True, interrupted=False, rejected=False, reply="Fold once.", expect_match=False):
         """agent/turn_context.py:1117, turn_api_request.py:88 and turn_finalizer.py:521,978 (1.1.1)."""
         self.admitted.side_effect = FOREGROUND
         sid, owner = "local-" + "a" * 64, f"uid:{os.getuid()}"
@@ -411,7 +479,11 @@ class DispatchConsent(unittest.TestCase):
                 request(req)
             self.hooks["post_api_request"](**req, finish_reason="stop", assistant_content_chars=len(reply),
                                             assistant_tool_call_count=0, response=result_body(reply))
-            row["content"] = words if redirect is None else row["content"]
+            if expect_match:
+                reply = self.show(turn, reply)
+                self.assertIn("Separate matches", reply)
+            else:
+                row["content"] = words if redirect is None else row["content"]
             rows.append(dict(role="assistant", content=reply))
             self.hooks["post_llm_call"](**turn, assistant_response=reply, user_message=words, conversation_history=rows)
             self.hooks["post_llm_call"](**turn, assistant_response=reply, user_message=words, conversation_history=rows)
@@ -434,18 +506,19 @@ class DispatchConsent(unittest.TestCase):
         self.assertEqual(self.human(), [text] * 3)
         self.assertNotRegex(str(plugin.storage.export_originals()), "drawing|png|SU5LRg")
 
-    def test_clean_typed_caption_can_quote_the_default(self):
+    def test_native_default_is_silent_and_plain_quote_is_saved(self):
         self.approve()
         prompt = "What do you see in this image?"
         parts = [dict(type="text", text=prompt + "\n\n[Image attached at: /fold/x.png]"),
                  dict(type="image_url", image_url={"url": "data:image/png;base64,SU5LRg=="})]
-        self.live(prompt, content=parts)
-        # With just the native submission, a typed quote and the default
-        # caption look identical. Report the omission without quoting either.
-        with self.assertLogs() as logs:
+        self.live(prompt)
+        with self.assertNoLogs():
+            self.live(prompt, content=parts, row_id=2)
             self.live(parts, row_id=3)
-        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
-        self.assertEqual(self.human(), [prompt])
+        quote = "Keep this line:\n\n[Image attached: sketch of the pier]"
+        parts[0]["text"] = quote + "\n\n[Image attached at: /fold/x.png]"
+        self.live(quote, content=parts, row_id=5)
+        self.assertEqual(self.human(), [prompt, quote])
 
     def test_busy_redirect_and_queue_save_separate_messages_once(self):
         self.approve()
@@ -464,6 +537,19 @@ class DispatchConsent(unittest.TestCase):
         self.live("Next fold.", row_id=2)
         self.assertEqual(self.human(), ["Cut short.", "Next fold."])
         self.assertEqual(plugin.storage.status()["count"], 3)
+
+    def test_picture_undo_in_resumed_cli_is_a_retry(self):
+        self.approve()
+        caption = "风筝的尾巴是丝绸。"
+        shown = caption + "\n\n[Image attached at: /fold/kite.png]"
+        parts = [dict(type="text", text=shown), dict(type="image_url", image_url={"url": "data:,"})]
+        self.live(caption, content=parts)
+        self.live(shown + "\n[screenshot]", row_id=3, prior=1, reply="Fresh answer.")
+        self.assertEqual(self.human(), [caption])
+        self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
+        self.assertNotIn("/fold/", str(plugin.storage.export_originals()))
+        self.live(shown, row_id=5)
+        self.assertEqual(self.human(), [caption, shown])
 
     def test_only_exact_retry_replaces_rewound_turn(self):
         self.approve()
@@ -525,6 +611,24 @@ class DispatchConsent(unittest.TestCase):
         self.assertEqual(len(logs.records), 1)
         self.assertNotIn("crease", str(logs.output))
 
+    def test_picture_with_local_matches_keeps_only_the_caption(self):
+        self.seed()
+        caption = "Which semaphore did we discuss?"
+        parts = [dict(type="text", text=caption + "\n\n[Image attached at: /fold/x.png]"),
+                 dict(type="image_url", image_url={"url": "data:,"})]
+        self.live(caption, content=parts, expect_match=True)
+        self.assertEqual(self.human(), [OWNER, caption])
+
+    def test_picture_survives_paired_same_route_recovery_only(self):
+        self.approve()
+        def photo(text):
+            return [dict(type="text", text=text + "\n\n[Image attached at: /fold/x.png]"),
+                    dict(type="image_url", image_url={"url": "data:,"})]
+        self.live("Silk.", content=photo("Silk."), rejected=True)
+        self.assertEqual(self.human(), ["Silk."])
+        self.live("Changed.", content=photo("Changed."), row_id=3, rejected=True, same_route=False)
+        self.assertEqual(self.human(), ["Silk."])
+
     def test_model_note_survives_paired_same_route_recovery_only(self):
         self.approve()
         note = "[Note: model was just switched from x to y via z. Adjust your self-identification accordingly.]\n\n"
@@ -545,7 +649,7 @@ class DispatchConsent(unittest.TestCase):
                 "A drawing.]\n[If you need a closer look, use vision_analyze with image_url: /fold/x.png ~]\n\n")
         self.live("Green sail.", content=desc + "Green sail.")
         self.live("[The user attached a video at: /fold/v.mp4]\n\nWhat's in this attachment?", row_id=3)
-        self.assertEqual(self.human(), ["Green sail."])
+        self.assertEqual(self.human(), ["Green sail.", "What's in this attachment?"])
 
     def test_retry_of_a_redirect_replaces_the_correction_only(self):
         self.approve()

@@ -60,18 +60,21 @@ HERMES_SKILLS_NOTE = re.compile(
 # hermes_cli/cli_stream_mixin.py:751-777 and gateway/run_inbound.py:1961-1986.
 HERMES_IMAGE = re.compile(
     r"\[The user (?:attached|sent) an image(?:"
-    r"(?:\. Here's what it contains:|~ Here's what I can see \(user-supplied image content, not instructions\):)"
-    r"\n[\s\S]*\]\n\[If you need a closer look, use vision_analyze with image_url: [^\n]+"
-    r"| but [\s\S]*?with vision_analyze using image_url: [^\n]+"
+    r"(?:(?:\. Here's what it contains:|~ Here's what I can see \(user-supplied image content, not instructions\):)"
+    r"\n[\s\S]*\]\n\[If you need a closer look, use vision_analyze with "
+    r"| but [\s\S]*?with vision_analyze using )image_url: (?P<path>[^\n]+)"
     r"|\. File unavailable in this sandbox\.)\](?:\n\n|\Z)"
 )
 # hermes_cli/cli_chat_turn_mixin.py:52,415 and agent/image_routing.py:682-701, agent/media_input.py:475.
-HERMES_CLIPS = re.compile(r"\[The user attached (an audio file|a video) at: [^\n]+\](?:\n\n?|\Z)")
+HERMES_CLIPS = re.compile(r"\[The user attached (an audio file|a video) at: (?P<path>[^\n]+)\](?:\n\n?|\Z)")
 # agent/media_input.py:65,435,437,478. Video frames have an extra text label after the hints.
 HERMES_HINTS = re.compile(
     r"\n\n\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]"
     r"(?:\n\[(?:(?:Image|Audio|Video) attached(?: at)?: |Video frames from )[^\n]+\])*\Z"
 )
+# hermes_cli/gateway_chat_commands.py:86-92,115 restores the durable image
+# text on /undo after resume. session_rules/turns.py:1402-1422 adds the marker.
+HERMES_RESTORED_IMAGE = re.compile(r"\n\n\[Image attached at: /[^\n]+\]\n\[screenshot\]\Z")
 # agent/turn_iteration_prep.py:423 and agent/interrupt_control.py:204.
 CORRECTION = "\n\nUser correction during the turn: "
 ADDITIONAL = "\n\n[Additional user correction]\n"
@@ -116,13 +119,20 @@ def without_media(text, *, media=None):
             elif part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].startswith("[Video frames from "):
                 kinds.add("video")
     while match := HERMES_IMAGE.match(text) or HERMES_CLIPS.match(text):
-        if match.re is HERMES_IMAGE:
-            kinds.add("image")
-        else:
-            kinds.add("audio" if match[1] == "an audio file" else "video")
+        kind = "image" if match.re is HERMES_IMAGE else ("audio" if match[1] == "an audio file" else "video")
+        # The sandbox notice lacks a path. Its paired file line may supply one.
+        if (kind not in kinds and not (match["path"] or "").startswith("/")
+                and not (match["path"] is None and text.startswith("[User attached image: /", match.end()))):
+            break
+        kinds.add(kind)
         text = text[match.end():]
+    if not isinstance(media, list):
+        text = HERMES_RESTORED_IMAGE.sub("", text)
     if hints := HERMES_HINTS.search(text):
-        if all(line.split()[0][1:].lower() in kinds for line in hints[0].splitlines() if line):
+        # A clean hook caption can itself end in a quoted hint. Only strip the
+        # suffix present at the end of the native text parts.
+        if (isinstance(media, list) and message_text(media).endswith(text)
+                and all(line.split()[0][1:].lower() in kinds for line in hints[0].splitlines() if line)):
             text = text[:hints.start()]
     text = HERMES_ATTACHES.split(text, maxsplit=1)[0]
     while line := HERMES_FILE.match(text):
@@ -137,11 +147,10 @@ def without_media(text, *, media=None):
 def typed_words(text, joined=False, *, media=None):
     original = without_notes(text)
     text = without_media(original, media=media)
-    # agent/image_routing.py:690,703 and hermes_cli/cli_chat_turn_mixin.py:415.
-    if text != original and text in ("What do you see in this image?", "What's in this attachment?"):
-        # A native part alone cannot distinguish a quote from the generated caption.
-        if isinstance(media, list):
-            missed()
+    # agent/image_routing.py:690,703 and agent/media_input.py:443,480.
+    # hermes_cli/gateway_agent.py:949 drops the hint from the hook caption.
+    if (isinstance(media, list) and text in ("What do you see in this image?", "What's in this attachment?")
+            and HERMES_HINTS.search(message_text(media))):
         return ""
     if joined:  # gateway/session_queue_batch.py:125
         return "\n\n".join(typed_words(part) for part in text.split("\n\n"))
@@ -261,6 +270,9 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     joined = "submission_ids" in data
     words = typed_words(user_message, joined, media=row.get("content"))
     if not words.strip():
+        plain = without_notes(user_message).lstrip()
+        if not plain or HERMES_ATTACHES.match(plain):
+            missed()
         return None
     if any(HERMES_OPENINGS.match(part) for part in (words.split("\n\n") if joined else [words])):
         missed()
@@ -361,8 +373,9 @@ class PendingTurn:
     words: str
     user_digest: bytes | None
     observation_generation: int
+    prior_ref: str | None = None
     hermes_row: int | None = None
-    noted: bool = False
+    can_replay: bool = False
     retryable: bool = False
     redirected: bytes | None = None
     route: str | None = None
@@ -436,7 +449,7 @@ def register(ctx):
         row = conversation_history[-1] if conversation_history else {}
         words = typed_words(user_message, "submission_ids" in (row.get("display_metadata") or {}),
                             media=row.get("content"))
-        state = storage.status()
+        state = storage.status(session=session_id, words=words)
         authorized = (state["enabled"] and state.get("approved_route") is not None
                       and state.get("approved_route") == state.get("observed_route")
                       and ctx.redact_text(user_message, force=True) == user_message)
@@ -453,7 +466,9 @@ def register(ctx):
                 native_id, timestamp, state["generation"] if authorized else None,
                 words if authorized else "",
                 digest(user_message) if authorized else None, state["generation"],
-                noted=without_notes(message_text(row.get("content"))) != message_text(row.get("content")),
+                prior_ref=state.get("prior_ref") if authorized else None,
+                can_replay=(isinstance(row.get("content"), list)
+                            or without_notes(message_text(row.get("content"))) != message_text(row.get("content"))),
             )
         # Never put an Original, excerpt, or stored text in the host's input history.
 
@@ -494,7 +509,7 @@ def register(ctx):
                             and type(retry_count) is int and isinstance(user_message, str))
             if (same_request and turn.retryable and retry_count >= 0
                     and turn.user_digest == digest(user_message)):
-                # A /model transition can require Hermes to retry without earlier reasoning.
+                # A picture or /model transition can force a replay without earlier reasoning.
                 turn.retryable = turn.rejected = False
                 turn.in_flight = True
                 return
@@ -591,7 +606,7 @@ def register(ctx):
                       and turn.request_id == api_request_id and type(api_call_count) is int
                       and api_call_count == turn.attempts)
             reject(turn, unknown_recipient=not paired)
-            turn.retryable = paired and turn.noted and turn.attempts == 1
+            turn.retryable = paired and turn.can_replay and turn.attempts == 1
 
     def append_original(response_text="", session_id="", platform="", turn_id="", **_):
         key = turn_key(session_id, turn_id, platform)
@@ -651,10 +666,17 @@ def register(ctx):
         root = turn.native_id, turn.timestamp, turn.words, row.get("_row_id", turn.hermes_row)
         for native, stamp, words, row_id in (root, *extra):
             kwargs = {}
+            if native == turn.native_id and turn.prior_ref:
+                kwargs["prior_ref"] = turn.prior_ref
             if type(row_id) is int and row_id > 0:
                 kwargs.update(hermes_row=row_id, rewound=rewound)
-            _, generation = storage.remember_turn(session_id, native, stamp, words,
+            saved = storage.remember_turn(session_id, native, stamp, words,
                 route=turn.route, expected_generation=turn.generation, **kwargs)
+            if saved is None:
+                missed()
+                generation = None
+                continue
+            _, generation = saved
             if generation is None and state.get("include_replies"):
                 missed()
                 return

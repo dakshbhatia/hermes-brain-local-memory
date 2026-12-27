@@ -132,7 +132,9 @@ class Foreground(unittest.TestCase):
                 self.assertEqual(self.storage.remember_turn.call_args.args[3], typed)
                 self.assertNotIn("nine", str(self.storage.mock_calls))
         self.storage.reset_mock()
-        self.turn(METADATA, "--- Attached Context ---\n\nThe kite shop opens at nine.")
+        with self.assertLogs() as logs:
+            self.turn(METADATA, "--- Attached Context ---\n\nThe kite shop opens at nine.")
+        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
         self.storage.remember_turn.assert_not_called()
         text = "What does --- Attached Context --- mean?\n--- Attached Context ---"
         self.turn(METADATA, text)
@@ -253,6 +255,25 @@ class Foreground(unittest.TestCase):
                 self.assertEqual(self.storage.remember_turn.call_args.args[3], "Keep this.")
         self.turn(dict(METADATA, submission_ids=["c"*32, "d"*32]), "First.\n\n" + line + "\nLast.")
         self.assertEqual(self.storage.remember_turn.call_args.args[3], "First.\n\nLast.")
+
+    def test_text_only_media_keeps_typed_words(self):
+        self.approve()
+        desc = ("[The user attached an image. Here's what it contains:\nA drawing.]\n"
+                "[If you need a closer look, use vision_analyze with image_url: /fold/a.png]\n\n")
+        for prefix, words in (
+            ("[User attached file: /srv/plan.pdf]\n", "What's in this attachment?"),
+            (desc, "What do you see in this image?"),
+            (desc, "Look at this list\n\n[Image attached: sketch of the north pier]"),
+            ("", "[The user attached a video at: the harbor fair]\n\nKeep this."),
+            ("", "[The user attached an audio file at: the harbor fair]\n\nKeep this."),
+            ("", desc.replace("/fold/a.png", "the harbor fair") + "Keep this."),
+            ("", "[The user sent an image. File unavailable in this sandbox.]\n\nKeep this."),
+        ):
+            with self.subTest(prefix=prefix, words=words), self.assertNoLogs():
+                self.storage.reset_mock()
+                self.turn(METADATA, prefix + words)
+                self.storage.remember_turn.assert_called_once()
+                self.assertEqual(self.storage.remember_turn.call_args.args[3].encode(), words.encode())
 
     def test_manifest_versions(self):
         self.assertIn("version: 0.4.14\n", (ROOT / "plugin.yaml").read_text())

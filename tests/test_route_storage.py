@@ -85,7 +85,7 @@ assert store._settings_digest(store._config_stamp()) is None
             stamp = time.time()
             store.remember_turn("s", str(i), stamp, words, route=A, expected_generation=gen,
                                 hermes_row=i, rewound=rewound)
-            answer = "tealquux" if i == 3 else f"Reply {i}."
+            answer = "tealquux" if i == 9 else f"Reply {i}."
             store.remember_reply("s", str(i), stamp, gen, answer, route=A)
 
         turn(1, "Fold one.", lambda _: False)
@@ -95,8 +95,10 @@ assert store._settings_digest(store._config_stamp()) is None
         self.assertEqual(store.status()["count"], 8)
         self.addCleanup(store.private_db().close)
         turn(9, "Fold two.", {3, 5, 7}.__contains__)
+        turn(11, "Fold two.", {3, 5, 7, 9}.__contains__)
         self.assertEqual([r["text"] for r in store.export_originals()], [
-            "Fold one.", "Reply 1.", "Fold three.", "Reply 5.", "Fold two. ", "Reply 7.", "Fold two.", "Reply 9."])
+            "Fold one.", "Reply 1.", "Fold two.", "Reply 3.", "Fold three.", "Reply 5.",
+            "Fold two. ", "Reply 7.", "Fold two.", "Reply 11."])
         for f in store.plugin_data_dir(store.NAME).rglob("*"):
             if f.is_file():
                 self.assertNotIn(b"tealquux", f.read_bytes(), f.name)
@@ -104,9 +106,29 @@ assert store._settings_digest(store._config_stamp()) is None
         def busy(_):
             raise RuntimeError("Busy")
 
-        turn(11, "Fold two.", busy)
-        turn(13, "Fold two.", lambda _: False)
-        self.assertEqual(store.status()["count"], 12)
+        turn(13, "Fold two.", busy)
+        turn(15, "Fold two.", lambda _: False)
+        self.assertEqual(store.status()["count"], 14)
+
+    def test_retry_only_follows_the_last_saved_prompt_in_its_chat(self):
+        gen = self.approve(A)
+        first, other, third = "帆是蓝色的。", "帆是红色的。", "船身是白色的。"
+        cases = [
+            ([first, first], {1}, [first]),
+            ([first, other, first], {1}, [first, other, first]),
+            ([first, other, first], {1, 2}, [first, other, first]),
+            ([first, other, third, first], {1}, [first, other, third, first]),
+            ([first, third, first], {1}, [first, third, first]),
+        ]
+        expected = []
+        for chat, (messages, gone, kept) in enumerate(cases):
+            for row, words in enumerate(messages, 1):
+                # A saved prompt with no Hermes row number still breaks the retry sequence.
+                store.remember_turn(str(chat), str(row), time.time(), words, route=A, expected_generation=gen,
+                                    hermes_row=None if words == third else row, rewound=gone.__contains__)
+            expected.extend(kept)
+        self.assertEqual([r["text"].encode() for r in store.export_originals()],
+                         [text.encode() for text in expected])
 
     def test_erased_word_absent_from_fts_and_all_plugin_files(self):
         gen = self.approve(A)
@@ -405,6 +427,12 @@ assert store._settings_digest(store._config_stamp()) is None
             store.change("erase_one", gen - 1, ref=ref)
         state = store.change("erase_one", gen, ref=ref)
         self.assertTrue(state["enabled"])
+        self.assertEqual(state["generation"], gen)
+        for action in ("approve", "approve_conversation", "disable", "erase"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "profile changed"):
+                store.change(action, gen - 1, reviewed_route=A)
+        with self.assertRaises(ValueError):
+            store.change("erase_one", gen, ref=ref)
         self.assertEqual(state["count"], 3)
         self.assertIsNone(store.original(ref))
         self.assertEqual(store.original(other), before)
