@@ -268,6 +268,41 @@ class DispatchConsent(unittest.TestCase):
         self.assertIsNone(plugin.storage.status()["observed_route"])
         self.assertEqual(plugin.storage.status()["count"], 0)
 
+    def test_correction_during_an_answer_keeps_consent_only_for_the_same_recipient(self):
+        for second, kept in ((dict(), True), (dict(url=B), False), (dict(mode="anthropic_messages"), False),
+                             (dict(url="https://user@provider.example/v1"), False)):
+            with self.subTest(second=second):
+                grant = self.approve()
+                turn = self.prompt(OWNER)
+                self.hooks["pre_api_request"](**self.event(turn), retry_count=0)
+                # The typed correction stops that request without any event and sends the next one.
+                self.dispatch(turn, PLEDGE, ordinal=2, attempt="req2", **second) if "mode" not in second else \
+                    self.hooks["pre_api_request"](**self.event(turn, ordinal=2, attempt="req2", **second), retry_count=0)
+                self.assertIsNone(self.show(turn, PLEDGE))
+                self.finish(turn, PLEDGE)
+                state = plugin.storage.status()
+                self.assertEqual(state["enabled"], kept)
+                self.assertEqual(state["count"], 0)
+                if kept:
+                    self.assertEqual(state, grant)
+                    later = self.prompt(OWNER)
+                    self.dispatch(later, PLEDGE)
+                    self.finish(later, PLEDGE)
+                    self.assertEqual(plugin.storage.status()["count"], 2)
+                else:
+                    self.assertIsNone(state["observed_route"])
+                plugin.storage.change("erase", plugin.storage.status()["generation"])
+
+    def test_after_a_correction_a_later_fallback_still_pauses(self):
+        self.approve()
+        turn = self.prompt(OWNER)
+        self.hooks["pre_api_request"](**self.event(turn), retry_count=0)
+        self.hooks["pre_api_request"](**self.event(turn, ordinal=2, attempt="req2"), retry_count=0)
+        self.assertTrue(plugin.storage.status()["enabled"])
+        self.dispatch(turn, "Fallback.", url=B, ordinal=3, attempt="req3")
+        self.assertFalse(plugin.storage.status()["enabled"])
+        self.assertIsNone(plugin.storage.status()["observed_route"])
+
     def test_only_complete_visible_ordinary_text_is_accepted(self):
         expected = hashlib.sha256(PLEDGE.encode()).digest()
         self.assertEqual(plugin.completed_text(result_body(PLEDGE), "stop", len(PLEDGE), 0), expected)

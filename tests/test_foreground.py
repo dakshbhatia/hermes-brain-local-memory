@@ -40,8 +40,8 @@ class Foreground(unittest.TestCase):
         self.storage.remember_turn.return_value = (None, 2)
 
     def turn(self, data, text="Private message", **fields):
-        row = dict(role="user", content=text, platform_message_id=uuid4().hex, timestamp=time.time(),
-                   display_metadata=data, **fields)
+        row = dict(dict(role="user", content=text, platform_message_id=uuid4().hex, timestamp=time.time(),
+                        display_metadata=data), **fields)
         turn = dict(session_id=SESSION, turn_id=uuid4().hex, platform="cli")
         self.hooks["pre_llm_call"](**turn, sender_id=OWNER, user_message=text, conversation_history=[row])
         request = dict(**turn, api_request_id="request", provider="custom", base_url="https://provider.example/v1",
@@ -66,31 +66,121 @@ class Foreground(unittest.TestCase):
                 self.storage.remember_turn.assert_called_once()
                 self.storage.remember_reply.assert_called_once()
 
-    def test_non_user_presentations_are_silent(self):
-        with self.assertNoLogs():
-            for presentation in ("notice", "other", None, False, ["user"]):
-                self.turn(dict(METADATA, presentation=presentation))
-                self.turn(dict(METADATA, presentation=presentation, unknown=True))
+    def approve(self):
+        self.state.update(enabled=True, generation=2, approved_route=self.route, observed_route=self.route)
+
+    def test_messages_with_known_extra_marks_are_saved_once(self):
+        self.approve()
+        ids = [METADATA["submission_id"], "d" * 32]
+        for marks, text in (
+            (dict(submission_ids=ids), "Buy the red string.\n\nThen tie the tail."),
+            (dict(title_preview="A long paste"), "A long paste about kites."),
+            (dict(reply_to=dict(author="assistant", excerpt="Which string?", row_id=4)), "The red one."),
+            (dict(reply_expected=True), "Which string is stronger?"),
+        ):
+            for data in (dict(METADATA, **marks), dict(METADATA, presentation="user", **marks)):
+                with self.subTest(marks=marks, data=data), self.assertNoLogs():
+                    self.storage.reset_mock()
+                    self.turn(data, text)
+                    self.storage.remember_turn.assert_called_once()
+                    self.assertEqual(self.storage.remember_turn.call_args.args[3], text)
+
+    def test_texts_written_by_hermes_are_never_saved(self):
+        self.approve()
+        typed = dict(METADATA, presentation="user")
+        for text in (
+            "[Continuing toward your standing goal]\nGoal: name the bows",
+            "[Continuing toward your standing goal — a quality gate failed]\nGoal: name the bows",
+            "[Checking the blocker on your paused goal]\nGoal: name the bows",
+            "[Continuing toward this kanban task — judge says it is not done yet]\nTask: name the bows",
+            "[The work looks complete, but the task is still open]\nReason: the bows have names",
+            "[/loop wakeup #3 — every 5m]\nRecurring task: count the bows",
+            "[Heartbeat — recurring instruction, fires every 5m]\nCount the bows.",
+            "[/plan — plan mode]\n\nFor this turn, you are in PLAN MODE.",
+            "[/learn] The user wants you to learn a reusable skill from the request below, and save it.",
+            "[/init] The user wants you to generate an AGENTS.md project-instructions file",
+            "[/init] The user wants you to UPDATE the existing AGENTS.md project-instructions file",
+            "Set up the 'Kite weather' automation for me (automation blueprint 'kite-weather'). Tells the wind.",
+            '[IMPORTANT: The user has invoked the "kite-knots" skill, indicating they want you to follow it.]',
+            '[IMPORTANT: The user has invoked the "kites" skill bundle, loading 2 skills together.]',
+            "[System note: The user invoked /browser connect and connected your browser tools]",
+            "[Internal notification, not user input]\nThe build ended.\n\n[User message]\nThanks.",
+            "[User message]\nThanks.\n\n[Internal notification, not user input]\nThe build ended.",
+        ):
+            joined = dict(typed, submission_ids=[METADATA["submission_id"], "d" * 32])
+            for data, message in ((METADATA, text), (typed, text), (joined, text), (joined, "A typed line.\n\n" + text)):
+                with self.subTest(message=message, data=data), self.assertNoLogs():
+                    self.turn(data, message)
         self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
 
-    def test_ineligible_rows_are_silent(self):
+    def test_the_content_of_an_attached_file_is_never_saved(self):
+        self.approve()
+        typed = "@file:note.txt What does this note say?"
+        for added in ("\n\n--- Attached Context ---\n\n@file:note.txt (9 tokens)\nThe kite shop opens at nine.",
+                      "\n\n--- Context Warnings ---\n- @file:nine.txt: file not found"):
+            with self.subTest(added=added), self.assertNoLogs():
+                self.storage.reset_mock()
+                self.turn(METADATA, typed + added)
+                self.storage.remember_turn.assert_called_once()
+                self.assertEqual(self.storage.remember_turn.call_args.args[3], typed)
+                self.assertNotIn("nine", str(self.storage.mock_calls))
+        self.storage.reset_mock()
+        self.turn(METADATA, "--- Attached Context ---\n\nThe kite shop opens at nine.")
+        self.storage.remember_turn.assert_not_called()
+        text = "What does --- Attached Context --- mean?\n--- Attached Context ---"
+        self.turn(METADATA, text)
+        self.assertEqual(self.storage.remember_turn.call_args.args[3], text)
+
+    def test_a_person_can_type_a_bracket(self):
+        self.approve()
+        for text in ("[/plan B] Call the harbor.", "[Heartbeat] The monitor is loud.", "[System notes] Where are they?",
+                     "[Continuing toward the harbor] We tie the kite there.", "[User messages] need a new title.",
+                     "[IMPORTANT: The user has left] is a bad title.", "[/loop] is a nice word.", "[x] Buy the string.",
+                     "Set up the 'red' kite for me.", "Why did it say [System note: hello]?"):
+            with self.subTest(text=text), self.assertNoLogs():
+                self.storage.reset_mock()
+                self.turn(dict(METADATA, presentation="user"), text)
+                self.storage.remember_turn.assert_called_once()
+
+    def test_rows_hermes_marks_as_its_own_are_silent(self):
         with self.assertNoLogs():
             self.turn(METADATA, display_kind="internal_notification")
-            self.turn(dict(METADATA, presentation="user", gateway_input_owner=str(uuid4())))
-            self.turn(dict(METADATA, presentation="user", submission_id=None))
+            self.turn(dict(METADATA, presentation="notice"))
+            self.turn(dict(METADATA, presentation="notice", unknown=True))
             self.session.user_id = "somebody-else"
             self.turn(dict(METADATA, private_key=True))
+            self.turn(dict(METADATA, presentation="other"))
         self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
 
     def test_unrecognized_metadata_warns_once_without_saving(self):
-        for data in (dict(METADATA, private_key="private value"), {"submission_id": METADATA["submission_id"]},
-                     {"gateway_input_owner": METADATA["gateway_input_owner"]}):
-            with self.subTest(data=data), patch.object(plugin, "_METADATA_WARNING", Lock()), self.assertLogs() as logs:
-                self.turn(data)
+        one, two = METADATA["submission_id"], "d" * 32
+        for data, fields in (
+            (dict(METADATA, private_key="private value"), {}),
+            ({"submission_id": one}, {}),
+            ({"gateway_input_owner": METADATA["gateway_input_owner"]}, {}),
+            (dict(METADATA, submission_id=None), {}),
+            (dict(METADATA, submission_id="cccccccc-cccc-cccc-cccc-cccccccccccc"), {}),
+            (dict(METADATA, submission_ids=[two, one]), {}),
+            (dict(METADATA, submission_ids=[one, "short"]), {}),
+            (dict(METADATA, submission_ids=[]), {}),
+            (dict(METADATA, submission_ids=one), {}),
+            (dict(METADATA, gateway_input_owner=str(uuid4())), {}),
+            (dict(METADATA, gateway_input_owner=7), {}),
+            (METADATA, dict(platform_message_id="7")),
+            (METADATA, dict(timestamp="2026-12-27T06:00:00Z")),
+            *((dict(METADATA, presentation=value), {}) for value in ("other", None, False, ["user"])),
+        ):
+            with self.subTest(data=data, fields=fields), patch.object(plugin, "_METADATA_WARNING", Lock()), \
+                    self.assertLogs() as logs:
+                self.turn(data, **fields)
                 self.assertEqual([record.getMessage() for record in logs.records], [
                     "Brain saved nothing: this version of Hermes marks messages in a way that Brain does not know yet. "
                     "Update the Brain plugin."
                 ])
-                self.turn(dict(data, presentation="user"), "Second private message")
+                self.turn(data, "Second private message", **fields)
                 self.assertEqual(len(logs.records), 1)
         self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
+
+    def test_each_plugin_warns_on_its_own(self):
+        # The hosted Brain plugin keeps its own mark on the same logger, so neither can silence the other.
+        self.assertIs(vars(plugin.logging.getLogger("brain.hermes"))["_local_metadata_warning"], plugin._METADATA_WARNING)

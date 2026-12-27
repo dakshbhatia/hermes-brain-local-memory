@@ -18,8 +18,60 @@ from .routes import dispatch_route
 LOCAL_SESSION = re.compile(r"local-[0-9a-f]{64}")
 MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
 MAX_BYTES = 98_304
-# Both plugins and any reloaded copies share one warning per process.
-_METADATA_WARNING = vars(logging.getLogger("brain.hermes")).setdefault("_metadata_warning", Lock())
+# How the texts begin that Hermes writes itself and stores like a typed message, with its file and line in
+# 1.1.1. The words are the same in 0.23.6, 1.0.8 and on main of December 26, 2026, where they exist.
+# A person can type a bracket too, so every entry is a whole opening.
+HERMES_OPENINGS = re.compile("|".join((
+    r"\[Continuing toward your standing goal\]",  # /goal: hermes_cli/goals/manager.py:77 (0.23.6: hermes_cli/goals.py:61)
+    r"\[Continuing toward your standing goal — a quality gate failed\]",  # /goal: hermes_cli/goals/manager.py:127
+    r"\[Checking the blocker on your paused goal\]",  # /goal: hermes_cli/goals/manager.py:117, since 1.0.8
+    r"\[Continuing toward this kanban task — judge says it is not done yet\]",  # hermes_cli/goals/kanban_loop.py:15
+    r"\[The work looks complete, but the task is still open\]",  # hermes_cli/goals/kanban_loop.py:28
+    r"\[/loop wakeup #",  # /loop: hermes_cli/loops.py:49
+    r"\[Heartbeat — recurring instruction, fires every ",  # /heartbeat: hermes_cli/heartbeat.py:24
+    r"\[/plan — plan mode\]",  # /plan: agent/plan_prompt.py:71
+    r"\[/learn\] The user wants you to learn a reusable skill from ",  # /learn: agent/learn_prompt.py:157
+    r"\[/init\] The user wants you to (?:generate an|UPDATE the existing) AGENTS\.md",  # /init: hermes_cli/init_command.py:36
+    r"Set up the '[^\n]*' automation for me \(automation blueprint '",  # /blueprint: hermes_cli/blueprint_cmd.py:118
+    r'\[IMPORTANT: The user has invoked the "',  # a skill's own command: agent/skill_commands.py:379 and 972
+    r"\[System note: ",  # /browser: hermes_cli/cli_commands_mixin.py:314 and 337; resumed work: gateway/run.py:1067
+    r"\[Internal notification, not user input\]",  # several waiting rows in one: gateway/session_queue_batch.py:122
+    r"\[User message\]",  # the same line, in front of the typed part, since 1.0.8
+)))
+# Under the typed words Hermes writes the content of a file named with @file: and its own warnings, each below
+# one of these whole lines: agent/context_references.py:359 and 362.
+HERMES_ATTACHED = re.compile(r"(?:\A|\n\n)--- (?:Context Warnings|Attached Context) ---\n")
+# Hermes adds these to a typed message; none of them changes what the person wrote.
+KNOWN_MARKS = {"presentation", "submission_ids", "title_preview", "reply_to", "reply_expected"}
+# Reloaded copies of this plugin share one warning per process.
+_METADATA_WARNING = vars(logging.getLogger("brain.hermes")).setdefault("_local_metadata_warning", Lock())
+
+
+def typed_words(text):
+    return HERMES_ATTACHED.split(text, maxsplit=1)[0]
+
+
+def known_form(row, data):
+    """Whether Hermes marked this typed message in the way this version knows."""
+    submission, timestamp = data.get("submission_id"), row.get("timestamp")
+    # Hermes joins messages that waited together into one row, under the ID of the first and a list of all.
+    joined = data.get("submission_ids", [submission])
+    if (
+        set(data) - KNOWN_MARKS != {"gateway_input_owner", "submission_id"}
+        or data.get("presentation", "user") != "user"
+        or not isinstance(joined, list)
+        or joined[:1] != [submission]
+        or not all(isinstance(x, str) and MESSAGE_ID.fullmatch(x) for x in (row.get("platform_message_id"), *joined))
+        or type(timestamp) not in (float, int)
+        or not math.isfinite(timestamp)
+        or not 0 < timestamp <= time.time() + 2
+    ):
+        return False
+    try:
+        viewer = UUID(data["gateway_input_owner"])
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return str(viewer) == data["gateway_input_owner"] and viewer.version == 5
 
 
 def foreground_message(session_id, sender_id, platform, parent_session_id, user_message, history):
@@ -35,7 +87,7 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
         or not isinstance(history, list)
         or not history
         or not isinstance(user_message, str)
-        or not user_message.strip()
+        or not typed_words(user_message).strip()
         or "\x00" in user_message
         or user_message.lstrip().startswith("/")
         or len(user_message) > MAX_BYTES
@@ -52,29 +104,11 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     data = row.get("display_metadata")
     # Accepted direct submissions carry two distinct host-minted IDs and a viewer owner UUID.
     # System notices, attachments and worker deliveries carry different metadata or content.
-    if row.get("display_kind") or not isinstance(data, dict) or data.get("presentation", "user") != "user":
+    if row.get("display_kind") or not isinstance(data, dict) or data.get("presentation") == "notice":
         return None
-    keys = set(data) - {"presentation"}
-    native_id, submission = row.get("platform_message_id"), data.get("submission_id")
-    if (
-        not isinstance(native_id, str)
-        or not MESSAGE_ID.fullmatch(native_id)
-        or ("submission_id" in keys and (not isinstance(submission, str) or not MESSAGE_ID.fullmatch(submission)))
-    ):
-        return None
-    try:
-        if "gateway_input_owner" in keys:
-            viewer = UUID(data["gateway_input_owner"])
-            if str(viewer) != data["gateway_input_owner"] or viewer.version != 5:
-                return None
-        timestamp = row["timestamp"]
-        if (
-            type(timestamp) not in (float, int)
-            or not math.isfinite(timestamp)
-            or not 0 < timestamp <= time.time() + 2
-        ):
-            return None
-    except (KeyError, ValueError, TypeError, AttributeError):
+    # What Hermes writes itself is never the person's own words, also not as one part of a joined row.
+    parts = user_message.split("\n\n") if "submission_ids" in data else [user_message]
+    if any(HERMES_OPENINGS.match(part) for part in parts):
         return None
     # Read exactly the current session metadata via Hermes's public storage interface.
     # One-shot sessions also advertise platform "cli", but have source "oneshot".
@@ -96,14 +130,14 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
         or origin.get("thread_id")
     ):
         return None
-    if keys != {"gateway_input_owner", "submission_id"}:
+    if not known_form(row, data):
         if _METADATA_WARNING.acquire(blocking=False):
             logging.getLogger(__name__).warning(
                 "Brain saved nothing: this version of Hermes marks messages in a way that Brain "
                 "does not know yet. Update the Brain plugin."
             )
         return None
-    return native_id, timestamp
+    return row["platform_message_id"], row["timestamp"]
 
 
 def final_text(history, native_id, reply):
@@ -233,7 +267,7 @@ def register(ctx):
             # An ungranted foreground turn observes the next successful destination only.
             pending[key] = PendingTurn(
                 native_id, timestamp, state["generation"] if authorized else None,
-                user_message if authorized and len(user_message) <= 4096 else "",
+                typed_words(user_message) if authorized and len(user_message) <= 4096 else "",
                 digest(user_message) if authorized else None, state["generation"],
             )
         # Never put an Original, excerpt, or stored text in the host's input history.
@@ -270,7 +304,9 @@ def register(ctx):
                     or type(retry_count) is not int or retry_count != 0 or turn.in_flight
                     or (turn.attempts and (not turn.tool_round or turn.route != route
                                           or turn.request_id == api_request_id))):
-                reject(turn)
+                # A correction typed during an answer stops the open request and sends the next one to the
+                # same recipient. Keep the consent, but not this turn.
+                reject(turn, unknown_recipient=not (turn.in_flight and route == turn.route))
                 return
             if not turn.attempts:
                 state = storage.status()
@@ -415,7 +451,7 @@ def register(ctx):
                 or (not local_only and ctx.redact_text(reply, force=True) != reply)):
             return
         _, generation = storage.remember_turn(
-            session_id, turn.native_id, turn.timestamp, user_message,
+            session_id, turn.native_id, turn.timestamp, typed_words(user_message),
             route=turn.route, expected_generation=turn.generation,
         )
         if generation is not None and not local_only:
