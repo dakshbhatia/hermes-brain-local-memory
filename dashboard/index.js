@@ -54,7 +54,7 @@
       setBusy(true);
       try {
         const next = await fetchJSON(api + "/control/" + action, {
-          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({generation:decision.generation, profile:decision.profile, reviewed_route:decision.observed_route, share_usage:decision.share_usage})
+          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({generation:decision.generation, profile:decision.profile, ref:decision.original?.id, reviewed_route:decision.observed_route, share_usage:decision.share_usage})
         });
         setState(next); setReview(""); setSource(null); setNotice("");
         window.dispatchEvent(new Event("brain-local-memory-updated"));
@@ -108,7 +108,7 @@
       setNotice("");
       const offer = action === "approve_conversation" && state.offer_usage &&
         navigator.doNotTrack !== "1" && !navigator.globalPrivacyControl;
-      setReview({action, share_usage:offer ? false : undefined, generation:state.generation, profile:state.profile, observed_route:state.observed_route});
+      setReview({action, original:action === "erase_one" ? source : undefined, share_usage:offer ? false : undefined, generation:state.generation, profile:state.profile, observed_route:state.observed_route});
     }
     async function open(ref, scope = state?.profile) {
       ref = ref.trim().replace(/^⟨B-|^B-|⟩$/g, "");
@@ -130,6 +130,13 @@
         h("p",null,"Import these messages into local memory for " + archive.reviewed_route + ". Chat can cite matching Originals. You can read their words in this dashboard. Disabling memory stops their use until you select this file again."),
         h("div",{className:"flex gap-2 mt-3"},button("Import this chat",importArchive,{disabled:busy}),
           button("Cancel",()=>setArchive(null),{disabled:busy})));
+    }
+    if (review && review.action === "erase_one") {
+      return h(Dialog,{title:"Erase this Original",cancel:()=>setReview("")},
+        h("h2",null,"Erase Original ⟨B-"+review.original.id+"⟩ from Brain Local Memory?"),
+        h("pre",{style:{whiteSpace:"pre-wrap"}},review.original.text),
+        button("Erase",()=>act(review.action, review),{disabled:busy}),
+        button("Cancel",()=>setReview("")),notice && h("p",{role:"status"},notice));
     }
     if (review) {
       return h(Dialog,{title:review.action === "approve_conversation" ? "Add Brain" : "Erase local memory", cancel:()=>setReview("")},
@@ -170,6 +177,7 @@
         button("Open Original",()=>open(typed)),
         h("ul",null,rows.map(x=>h("li",{key:x.id},button("⟨B-"+x.id+"⟩ "+(speakerName(x.role)+": ")+x.preview,()=>open(x.id)))))),
       source && h("section",null,h("h2",null,speakerName(source.role)+" · Original ⟨B-"+source.id+"⟩"),source.origin==="alfred_chat" && h("p",null,"Imported Alfred chat · message "+(source.ordinal+1)),h("pre",{style:{whiteSpace:"pre-wrap"}},source.text),
+        button("Erase this Original",()=>reviewAction("erase_one"),{disabled:busy}),
         source.in_reply_to && button("Open the user’s message",()=>open(source.in_reply_to))),
       notice && h("p",{role:"status"},notice));
   }

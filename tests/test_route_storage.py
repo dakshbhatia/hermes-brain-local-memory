@@ -288,3 +288,73 @@ class RouteStorage(unittest.TestCase):
         _, allowed = store.remember_turn("s", "n", time.time(), "Blush poppies", route=B, expected_generation=fresh)
         self.assertIsNone(allowed)
         self.assertFalse(store.source_refs("next", "id", time.time(), "blush poppies", route=B, expected_generation=fresh))
+
+    def test_only_onboarding_seen_is_ignored(self):
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        gen = self.approve(A)
+        config.write_text("onboarding:\n  seen:\n    busy_input_prompt: true\n")
+        self.assertEqual(store.status()["generation"], gen)
+        base = "display: {show_cost: false}\nonboarding: {build: keep}\nseen: other\n"
+        config.write_text(base)
+        self.assertFalse(store.status()["enabled"])
+        gen = self.approve(A)
+        with_tip = "onboarding: {seen: {tip: true}, build: keep}\nseen: other\ndisplay: {show_cost: false}\n"
+        config.write_text(with_tip)
+        self.assertEqual(store.status()["generation"], gen)
+        for old, new in (("keep", "changed"), ("other", "new"), ("false", "true")):
+            with self.subTest(key=old):
+                config.write_text(with_tip)
+                self.approve(A)
+                config.write_text(with_tip.replace(old, new))
+                self.assertFalse(store.status()["enabled"])
+
+    def test_erase_one_keeps_neighbor_and_removes_search_hit(self):
+        gen = self.approve(A)
+        ref = self.save("one", "First fold.", "Cobalt sail.", A, gen)
+        other = self.save("two", "Second fold.", "Gold sail.", A, gen)
+        before = store.original(other)
+        with self.assertRaises(ValueError):
+            store.change("erase_one", gen - 1, ref=ref)
+        state = store.change("erase_one", gen, ref=ref)
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["count"], 3)
+        self.assertIsNone(store.original(ref))
+        self.assertEqual(store.original(other), before)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM memory_search WHERE memory_search MATCH 'cobalt'").fetchone()[0], 0)
+
+    def test_dashboard_erase_removes_replays_and_keeps_other_messages(self):
+        module = importlib.util.spec_from_file_location("controls", ROOT / "dashboard/plugin_api.py")
+        api = importlib.util.module_from_spec(module)
+        module.loader.exec_module(api)
+        gen = self.approve(A)
+        ref = self.save("one", "First fold.", "Cobalt sail.", A, gen)
+        stamp = time.time()
+        store.remember_turn("two", "next", stamp, "Second fold.", route=A, expected_generation=gen)
+        store.remember_reply("two", "next", stamp, gen, "Cobalt sail.", replay_of=ref, route=A)
+        with self.assertRaises(api.HTTPException):
+            api.change("erase_one", api.Decision(generation=gen, profile="wrong", ref=ref))
+        self.assertEqual(store.status()["count"], 4)
+        api.change("erase_one", api.Decision(generation=gen, profile=store.import_profile_key(), ref=ref))
+        self.assertEqual([r["text"] for r in store.export_originals()], ["First fold.", "Second fold."])
+
+    def test_0413_columns_and_export_survive_tip_and_rollback(self):
+        import json
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        config.write_text("display: {cost: false}\n")
+        gen = self.approve(A)
+        self.save("one", "Blue  🪁\n", "Gold sail.", A, gen)
+        before = json.dumps(store.export_originals(), ensure_ascii=False).encode()
+        with store.database() as db:
+            db.execute("DROP INDEX memories_hermes_row")
+            db.execute("ALTER TABLE memories DROP COLUMN hermes_row")
+            db.execute("ALTER TABLE consent DROP COLUMN settings_digest")
+            old_columns = ",".join(row[1] for row in db.execute("PRAGMA table_info(memories)"))
+            old_rows = db.execute("SELECT * FROM memories ORDER BY id").fetchall()
+        self.assertEqual(store.status()["generation"], gen)
+        config.write_text("display: {cost: false}\nonboarding: {seen: {busy_input_prompt: true}}\n")
+        self.assertEqual(store.status()["generation"], gen)
+        self.assertEqual(json.dumps(store.export_originals(), ensure_ascii=False).encode(), before)
+        with store.database() as db:
+            self.assertEqual(db.execute(f"SELECT {old_columns} FROM memories ORDER BY id").fetchall(), old_rows)
+            self.assertEqual(db.execute("SELECT observed_config FROM consent").fetchone()[0], store._config_stamp())

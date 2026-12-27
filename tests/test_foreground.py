@@ -148,7 +148,7 @@ class Foreground(unittest.TestCase):
         self.assertNotIn("plan [2]", str(self.storage.mock_calls))
         self.storage.reset_mock()
         with self.assertNoLogs():
-            for alone in (line, f"{line}\n\n--- Attached Context ---\n\nThe kite shop opens at nine."):
+            for alone in (line, f"{line}\n--- Attached Context ---\n\nUnsent.", f"{line}\n\n--- Attached Context ---\n\nThe kite shop opens at nine."):
                 self.turn(METADATA, alone)
         self.assertFalse(self.storage.mock_calls)
 
@@ -174,8 +174,9 @@ class Foreground(unittest.TestCase):
                         f"{MODEL_NOTE}\n\n{text} More.", f"{MODEL_NOTE}\n\n{MODEL_NOTE}\n\n{text}",
                         f"[Note: model was just switched from a to b.]\n\n{text}", f"[Note: something else.]\n\n{text}",
                         [dict(type="text", text=f"{MODEL_NOTE}\n\n{text}")], None):
-            with self.subTest(content=content), self.assertNoLogs():
+            with self.subTest(content=content), self.assertLogs() as logs:
                 self.turn(METADATA, text, content=content)
+                self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
         self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
 
     def test_a_person_can_type_a_bracket(self):
@@ -229,9 +230,33 @@ class Foreground(unittest.TestCase):
                     "Update the Brain plugin."
                 ])
                 self.turn(data, "Second private message", **fields)
-                self.assertEqual(len(logs.records), 1)
+                self.assertEqual([r.getMessage() for r in logs.records[1:]], ["Brain did not save this typed message."])
         self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
 
     def test_each_plugin_warns_on_its_own(self):
         # The hosted Brain plugin keeps its own mark on the same logger, so neither can silence the other.
         self.assertIs(vars(plugin.logging.getLogger("brain.hermes"))["_local_metadata_warning"], plugin._METADATA_WARNING)
+
+    def test_media_headers_and_second_queued_file_line(self):
+        self.approve()
+        for kind in ("image", "audio", "video", "file"):
+            line = f"[User attached {kind}: /fold/payload]"
+            with self.subTest(kind=kind):
+                self.storage.reset_mock()
+                self.turn(METADATA, line)
+                self.storage.remember_turn.assert_not_called()
+                self.turn(METADATA, line + "\nKeep this.")
+                self.assertEqual(self.storage.remember_turn.call_args.args[3], "Keep this.")
+                self.turn(dict(METADATA, submission_ids=["c"*32, "d"*32]), "First.\n\n" + line + "\nLast.")
+                self.assertEqual(self.storage.remember_turn.call_args.args[3], "First.\n\nLast.")
+
+    def test_manifest_versions(self):
+        self.assertIn("version: 0.4.14\n", (ROOT / "plugin.yaml").read_text())
+        self.assertIn('"version": "0.4.14"', (ROOT / "dashboard/manifest.json").read_text())
+
+    def test_longer_goal_sentence_is_a_persons_own(self):
+        self.approve()
+        text = "[Goal set] Continue with the goal you were just given in the blue notebook."
+        self.turn(METADATA, text)
+        self.storage.remember_turn.assert_called_once()
+        self.assertEqual(self.storage.remember_turn.call_args.args[3].encode(), text.encode())
