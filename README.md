@@ -21,13 +21,17 @@ Leave the developer’s personal profile unchanged.
 In a new chat, ask “What did you say you’d do?” Open the cited Original in
 **Brain Local Memory** and check the words and speaker.
 
+## What's new in 0.4.13
+
+Hermes 1.1 and later: messages are saved again. Restart Hermes after the update.
+
 ## Install from Git
 
 The catalog command above is the shortest route. Both need stock Hermes Agent 0.23.6 or later on macOS or Linux. To install the tagged release from Git instead:
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.12 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.13 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 

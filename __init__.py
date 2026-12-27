@@ -1,6 +1,7 @@
 """Cited local memory from eligible foreground messages in the active Hermes profile."""
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -17,6 +18,8 @@ from .routes import dispatch_route
 LOCAL_SESSION = re.compile(r"local-[0-9a-f]{64}")
 MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
 MAX_BYTES = 98_304
+# Both plugins and any reloaded copies share one warning per process.
+_METADATA_WARNING = vars(logging.getLogger("brain.hermes")).setdefault("_metadata_warning", Lock())
 
 
 def foreground_message(session_id, sender_id, platform, parent_session_id, user_message, history):
@@ -49,23 +52,24 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     data = row.get("display_metadata")
     # Accepted direct submissions carry two distinct host-minted IDs and a viewer owner UUID.
     # System notices, attachments and worker deliveries carry different metadata or content.
-    if not isinstance(data, dict) or set(data) != {"gateway_input_owner", "submission_id"}:
+    if row.get("display_kind") or not isinstance(data, dict) or data.get("presentation", "user") != "user":
         return None
+    keys = set(data) - {"presentation"}
     native_id, submission = row.get("platform_message_id"), data.get("submission_id")
     if (
         not isinstance(native_id, str)
         or not MESSAGE_ID.fullmatch(native_id)
-        or not isinstance(submission, str)
-        or not MESSAGE_ID.fullmatch(submission)
+        or ("submission_id" in keys and (not isinstance(submission, str) or not MESSAGE_ID.fullmatch(submission)))
     ):
         return None
     try:
-        viewer = UUID(data["gateway_input_owner"])
+        if "gateway_input_owner" in keys:
+            viewer = UUID(data["gateway_input_owner"])
+            if str(viewer) != data["gateway_input_owner"] or viewer.version != 5:
+                return None
         timestamp = row["timestamp"]
         if (
-            str(viewer) != data["gateway_input_owner"]
-            or viewer.version != 5
-            or type(timestamp) not in (float, int)
+            type(timestamp) not in (float, int)
             or not math.isfinite(timestamp)
             or not 0 < timestamp <= time.time() + 2
         ):
@@ -91,6 +95,13 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
         or origin.get("chat_id") != session_id
         or origin.get("thread_id")
     ):
+        return None
+    if keys != {"gateway_input_owner", "submission_id"}:
+        if _METADATA_WARNING.acquire(blocking=False):
+            logging.getLogger(__name__).warning(
+                "Brain saved nothing: this version of Hermes marks messages in a way that Brain "
+                "does not know yet. Update the Brain plugin."
+            )
         return None
     return native_id, timestamp
 
