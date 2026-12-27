@@ -999,6 +999,7 @@ def _letter_candidates(db, request, session, scope, others):
     skip = request.strip().rstrip(_TRAILING)
     bare = len(skip) > 1 and UNSPACED.fullmatch(skip) and not request.rstrip().endswith(("?", "？"))
     matches, copies, count, visible = [], [], Counter(), 0
+    starts, deferred = {}, []
     for rowid, text, captured in db.execute(query, args):
         visible += 1
         found = [piece for piece in pieces if piece in text]
@@ -1027,13 +1028,6 @@ def _letter_candidates(db, request, session, scope, others):
                 if (lead and not text.startswith(rest[0], lead.end())
                         and not text[lead.end():lead.end() + 1].isdigit()):
                     continue
-        if not named and run and text.startswith(request[0]):
-            other = UNSPACED.match(text)[0]
-            prefix = os.path.commonprefix((run[0], other))
-            # Without a separator, require two substantial, otherwise unrelated
-            # continuations. Short questions often begin with a two-letter noun.
-            if min(len(run[0]), len(other)) - len(prefix) >= max(5, len(prefix)) and all(p in prefix for p in found):
-                continue
         found.extend(named)
         if BRAIN_CREDENTIAL.search(text) or ACTIVE_DISPLAY.search(text):
             continue
@@ -1042,6 +1036,17 @@ def _letter_candidates(db, request, session, scope, others):
             # more common. It can still point to a reply in the same turn.
             copies.append((captured, rowid, found))
             continue
+        if not named and run and text.startswith(request[0]):
+            other = UNSPACED.match(text)[0]
+            prefix = os.path.commonprefix((run[0], other))
+            # Two adjacent pairs can identify a shared subject. A bare opening
+            # alone is still insufficient when the continuations are unrelated.
+            if len(prefix) >= 3:
+                starts[rowid] = prefix
+            if min(len(run[0]), len(other)) - len(prefix) >= max(5, len(prefix)) and all(p in prefix for p in found):
+                if rowid in starts:
+                    deferred.append((captured, rowid, found))
+                continue
         count.update(found)
         matches.append((rowid, found, len(named), captured))
 
@@ -1061,6 +1066,18 @@ def _letter_candidates(db, request, session, scope, others):
     ranked = [((named, coverage, score), at, rowid, found)
               for named, coverage, score, at, rowid, found in weighted
               if named or coverage >= 2 or score >= cutoff]
+    # An independently admitted answer can establish the opening shared
+    # with a correction. Score those answers alike so that repeating the
+    # question's ending cannot outrank the date of the correction.
+    shared = {}
+    for score, _, rowid, _ in ranked:
+        if rowid in starts:
+            key = starts[rowid]
+            shared[key] = max(shared.get(key, ()), score)
+    ranked = [(shared.get(starts.get(rowid), score), at, rowid, found)
+              for score, at, rowid, found in ranked]
+    ranked.extend((shared[starts[rowid]], at, rowid, found)
+                  for at, rowid, found in deferred if starts[rowid] in shared)
     result = {rowid: (score, found) for score, _, rowid, found in sorted(ranked, reverse=True)[:48]}
     for _, rowid, found in sorted(copies, reverse=True)[:3]:
         result[rowid] = (None, found)
