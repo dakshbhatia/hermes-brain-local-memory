@@ -3,6 +3,8 @@ import importlib.util
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -36,6 +38,114 @@ class RouteStorage(unittest.TestCase):
         self.assertEqual(saved, generation)
         store.remember_reply(session, "turn", stamp, saved, answer, route=route)
         return store.source_id(session, "turn", "assistant")
+
+    def test_plugin_load_and_settings_with_only_base_dependencies(self):
+        # Start with no site packages or cached imports. Restrict discovery even on
+        # a developer machine with optional dependencies installed beside Hermes.
+        probe = r"""
+import importlib.util, sys
+from pathlib import Path
+
+class BaseOnly:
+    def find_spec(self, fullname, path, target=None):
+        allowed = {"persistence", "persistence_assembly", "plugins", "hermes_constants",
+                   "hermes_dir_acl", "hermes_cli", "sqlite_support", "hermes_yaml",
+                   "ruamel", "markdown_it", "mdurl", "brain_local"}
+        if fullname.split(".")[0] not in sys.stdlib_module_names | allowed:
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, BaseOnly())
+sys.path.extend(sys.argv[2:])
+spec = importlib.util.spec_from_file_location("brain_local", Path(sys.argv[1]) / "__init__.py")
+plugin = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = plugin
+spec.loader.exec_module(plugin)
+store = plugin.storage
+before = store._settings_digest(store._config_stamp())
+assert before is not None
+Path("config.yaml").write_text("model: fold\nonboarding: {seen: {tip: true}}\n")
+assert store._settings_digest(store._config_stamp()) == before
+Path("config.yaml").write_text('model: "off"\n')
+quoted = store._settings_digest(store._config_stamp())
+Path("config.yaml").write_text("model: off\n")
+assert quoted is not None and store._settings_digest(store._config_stamp()) != quoted
+Path("config.yaml").write_text("model: [broken\n")
+assert store._settings_digest(store._config_stamp()) is None
+"""
+        profile = Path(os.environ["HERMES_HOME"])
+        (profile / "config.yaml").write_text("model: fold\n")
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", probe, str(ROOT), *sys.path],
+                                cwd=profile, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_only_exact_rewound_words_replace_one_saved_turn(self):
+        gen = self.approve(A)
+
+        def turn(i, words, rewound):
+            stamp = time.time()
+            store.remember_turn("s", str(i), stamp, words, route=A, expected_generation=gen,
+                                hermes_row=i, rewound=rewound)
+            answer = "tealquux" if i == 9 else f"Reply {i}."
+            store.remember_reply("s", str(i), stamp, gen, answer, route=A)
+
+        turn(1, "Fold one.", lambda _: False)
+        turn(3, "Fold two.", lambda _: False)
+        turn(5, "Fold three.", lambda _: False)
+        turn(7, "Fold two. ", {3, 5}.__contains__)  # a trailing space is a change
+        self.assertEqual(store.status()["count"], 8)
+        self.addCleanup(store.private_db().close)
+        turn(9, "Fold two.", {3, 5, 7}.__contains__)
+        turn(11, "Fold two.", {3, 5, 7, 9}.__contains__)
+        self.assertEqual([r["text"] for r in store.export_originals()], [
+            "Fold one.", "Reply 1.", "Fold two.", "Reply 3.", "Fold three.", "Reply 5.",
+            "Fold two. ", "Reply 7.", "Fold two.", "Reply 11."])
+        for f in store.plugin_data_dir(store.NAME).rglob("*"):
+            if f.is_file():
+                self.assertNotIn(b"tealquux", f.read_bytes(), f.name)
+
+        def busy(_):
+            raise RuntimeError("Busy")
+
+        turn(13, "Fold two.", busy)
+        turn(15, "Fold two.", lambda _: False)
+        self.assertEqual(store.status()["count"], 14)
+
+    def test_retry_only_follows_the_last_saved_prompt_in_its_chat(self):
+        gen = self.approve(A)
+        first, other, third = "帆是蓝色的。", "帆是红色的。", "船身是白色的。"
+        cases = [
+            ([first, first], {1}, [first]),
+            ([first, other, first], {1}, [first, other, first]),
+            ([first, other, first], {1, 2}, [first, other, first]),
+            ([first, other, third, first], {1}, [first, other, third, first]),
+            ([first, third, first], {1}, [first, third, first]),
+        ]
+        expected = []
+        for chat, (messages, gone, kept) in enumerate(cases):
+            for row, words in enumerate(messages, 1):
+                # A saved prompt with no Hermes row number still breaks the retry sequence.
+                store.remember_turn(str(chat), str(row), time.time(), words, route=A, expected_generation=gen,
+                                    hermes_row=None if words == third else row, rewound=gone.__contains__)
+            expected.extend(kept)
+        self.assertEqual([r["text"].encode() for r in store.export_originals()],
+                         [text.encode() for text in expected])
+
+    def test_erased_word_absent_from_fts_and_all_plugin_files(self):
+        gen = self.approve(A)
+        token = "zanzibarquux"
+        ref = self.save("one", "First fold.", "Cobalt " + token + ".", A, gen)
+        self.save("two", "Second fold.", "Gold sail.", A, gen)
+        folder = store.plugin_data_dir(store.NAME)
+        # Keep a second connection open so SQLite cannot remove the WAL on last close.
+        other = store.private_db()
+        self.addCleanup(other.close)
+        self.assertTrue(any(token.encode() in f.read_bytes() for f in folder.rglob("*") if f.is_file()))
+        store.change("erase_one", gen, ref=ref)
+        self.assertEqual(other.execute("SELECT count(*) FROM memory_search_data WHERE instr(block, ?)",
+                                       (token.encode(),)).fetchone()[0], 0)
+        for f in folder.rglob("*"):
+            if f.is_file():
+                self.assertNotIn(token.encode(), f.read_bytes(), f.name)
 
     def test_voice_backfill_work_scales_with_the_pending_history(self):
         self.approve(A)
@@ -288,3 +398,79 @@ class RouteStorage(unittest.TestCase):
         _, allowed = store.remember_turn("s", "n", time.time(), "Blush poppies", route=B, expected_generation=fresh)
         self.assertIsNone(allowed)
         self.assertFalse(store.source_refs("next", "id", time.time(), "blush poppies", route=B, expected_generation=fresh))
+
+    def test_only_onboarding_seen_is_ignored(self):
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        gen = self.approve(A)
+        config.write_text("onboarding:\n  seen:\n    busy_input_prompt: true\n")
+        self.assertEqual(store.status()["generation"], gen)
+        base = "display: {show_cost: false}\nonboarding: {build: keep}\nseen: other\n"
+        config.write_text(base)
+        self.assertFalse(store.status()["enabled"])
+        gen = self.approve(A)
+        with_tip = "onboarding: {seen: {tip: true}, build: keep}\nseen: other\ndisplay: {show_cost: false}\n"
+        config.write_text(with_tip)
+        self.assertEqual(store.status()["generation"], gen)
+        for old, new in (("keep", "changed"), ("other", "new"), ("false", "true")):
+            with self.subTest(key=old):
+                config.write_text(with_tip)
+                self.approve(A)
+                config.write_text(with_tip.replace(old, new))
+                self.assertFalse(store.status()["enabled"])
+
+    def test_erase_one_keeps_neighbor_and_removes_search_hit(self):
+        gen = self.approve(A)
+        ref = self.save("one", "First fold.", "Cobalt sail.", A, gen)
+        other = self.save("two", "Second fold.", "Gold sail.", A, gen)
+        before = store.original(other)
+        with self.assertRaises(ValueError):
+            store.change("erase_one", gen - 1, ref=ref)
+        state = store.change("erase_one", gen, ref=ref)
+        self.assertTrue(state["enabled"])
+        self.assertEqual(state["generation"], gen)
+        for action in ("approve", "approve_conversation", "disable", "erase"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "profile changed"):
+                store.change(action, gen - 1, reviewed_route=A)
+        with self.assertRaises(ValueError):
+            store.change("erase_one", gen, ref=ref)
+        self.assertEqual(state["count"], 3)
+        self.assertIsNone(store.original(ref))
+        self.assertEqual(store.original(other), before)
+        with store.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM memory_search WHERE memory_search MATCH 'cobalt'").fetchone()[0], 0)
+
+    def test_dashboard_erase_removes_replays_and_keeps_other_messages(self):
+        module = importlib.util.spec_from_file_location("controls", ROOT / "dashboard/plugin_api.py")
+        api = importlib.util.module_from_spec(module)
+        module.loader.exec_module(api)
+        gen = self.approve(A)
+        ref = self.save("one", "First fold.", "Cobalt sail.", A, gen)
+        stamp = time.time()
+        store.remember_turn("two", "next", stamp, "Second fold.", route=A, expected_generation=gen)
+        store.remember_reply("two", "next", stamp, gen, "Cobalt sail.", replay_of=ref, route=A)
+        with self.assertRaises(api.HTTPException):
+            api.change("erase_one", api.Decision(generation=gen, profile="wrong", ref=ref))
+        self.assertEqual(store.status()["count"], 4)
+        api.change("erase_one", api.Decision(generation=gen, profile=store.import_profile_key(), ref=ref))
+        self.assertEqual([r["text"] for r in store.export_originals()], ["First fold.", "Second fold."])
+
+    def test_0413_columns_and_export_survive_tip_and_rollback(self):
+        import json
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        config.write_text("display: {cost: false}\n")
+        gen = self.approve(A)
+        self.save("one", "Blue  🪁\n", "Gold sail.", A, gen)
+        before = json.dumps(store.export_originals(), ensure_ascii=False).encode()
+        with store.database() as db:
+            db.execute("DROP INDEX memories_hermes_row")
+            db.execute("ALTER TABLE memories DROP COLUMN hermes_row")
+            db.execute("ALTER TABLE consent DROP COLUMN settings_digest")
+            old_columns = ",".join(row[1] for row in db.execute("PRAGMA table_info(memories)"))
+            old_rows = db.execute("SELECT * FROM memories ORDER BY id").fetchall()
+        self.assertEqual(store.status()["generation"], gen)
+        config.write_text("display: {cost: false}\nonboarding: {seen: {busy_input_prompt: true}}\n")
+        self.assertEqual(store.status()["generation"], gen)
+        self.assertEqual(json.dumps(store.export_originals(), ensure_ascii=False).encode(), before)
+        with store.database() as db:
+            self.assertEqual(db.execute(f"SELECT {old_columns} FROM memories ORDER BY id").fetchall(), old_rows)
+            self.assertEqual(db.execute("SELECT observed_config FROM consent").fetchone()[0], store._config_stamp())

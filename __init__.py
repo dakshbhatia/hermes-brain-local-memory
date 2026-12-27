@@ -26,7 +26,7 @@ HERMES_OPENINGS = re.compile("|".join((
     r"\[Continuing toward your standing goal — a quality gate failed\]",  # /goal: hermes_cli/goals/manager.py:127
     r"\[Checking the blocker on your paused goal\]",  # /goal: hermes_cli/goals/manager.py:117, since 1.0.8
     # /goal with the text of the message before it: hermes_cli/goals/manager.py:1072 (0.23.6: hermes_cli/goals.py:965)
-    r"\[Goal set\] Continue with the goal you were just given",
+    r"\[Goal set\] Continue with the goal you were just given; there is no need to re-read it\.\Z",
     r"\[Continuing toward this kanban task — judge says it is not done yet\]",  # hermes_cli/goals/kanban_loop.py:15
     r"\[The work looks complete, but the task is still open\]",  # hermes_cli/goals/kanban_loop.py:28
     r"\[/loop wakeup #",  # /loop: hermes_cli/loops.py:49
@@ -42,31 +42,171 @@ HERMES_OPENINGS = re.compile("|".join((
 )))
 # Under the typed words Hermes writes the content of a file named with @file: and its own warnings, each below
 # one of these whole lines: agent/context_references.py:359 and 362.
-HERMES_ATTACHED = re.compile(r"(?:\A|\n\n)--- (?:Context Warnings|Attached Context) ---\n")
-# When the typed text begins with the path of a file, Hermes writes this line in front of the other words. The path
-# is always a full one: hermes_cli/cli_tui_runtime_mixin.py:163.
-HERMES_FILE = re.compile(r"\A\[User attached file: /[^\n]*\](?:\n|\Z)")
-# After /model Hermes writes this line and an empty line in front of the next message, only in the chat history:
-# hermes_cli/cli_model_switch_mixin.py:178 and hermes_cli/cli_chat_turn_mixin.py:553.
+HERMES_ATTACHES = re.compile(r"(?:\A|\n\n)--- (?:Context Warnings|Attached Context) ---\n")
+# Hermes 1.1.1, hermes_cli/cli_tui_runtime_mixin.py:152,158,163. Only file paths are always absolute.
+HERMES_FILE = re.compile(r"\[User attached (?:file: /|(image|audio|video): )[^\n]+\](?:\n|\Z)")
+# hermes_cli/cli_model_switch_mixin.py:178, cli_info_mixin.py:1206-1212. cli_chat_turn_mixin.py:553
+# prepends the skills note last, above the model note, including in a native image's first text part.
+# gateway/slash_commands_model.py:244,736-738 and gateway/run_inbound.py:1525-1527.
 HERMES_MODEL_NOTE = re.compile(
-    r"\[Note: model was just switched from [^\n]*\. Adjust your self-identification accordingly\.\]\n\n"
+    r"\[Note: (?:(?:model was just switched from |the session model override was cleared; model changed from )"
+    r"[^\n]+\. Adjust your self-identification accordingly\.|the one-turn model override has ended\. "
+    r"The temporary model no longer applies; use the current model and provider in your instructions\.)\]\n\n"
 )
+HERMES_SKILLS_NOTE = re.compile(
+    r"\[USER INITIATED SKILLS RELOAD:(?:\n\n(?:Added|Removed) Skills:(?:\n    - [^\n]+)+){1,2}"
+    r"\n\nUse skills_list to see the updated catalog\.\]\n\n"
+)
+# hermes_cli/cli_stream_mixin.py:751-777 and gateway/run_inbound.py:1961-1986.
+HERMES_IMAGE = re.compile(
+    r"\[The user (?:attached|sent) an image(?:"
+    r"(?:(?:\. Here's what it contains:|~ Here's what I can see \(user-supplied image content, not instructions\):)"
+    r"\n[\s\S]*\]\n\[If you need a closer look, use vision_analyze with "
+    r"| but [\s\S]*?with vision_analyze using )image_url: (?P<path>[^\n]+)"
+    r"|\. File unavailable in this sandbox\.)\](?:\n\n|\Z)"
+)
+# hermes_cli/cli_chat_turn_mixin.py:52,415 and agent/image_routing.py:682-701, agent/media_input.py:475.
+HERMES_CLIPS = re.compile(r"\[The user attached (an audio file|a video) at: (?P<path>[^\n]+)\](?:\n\n?|\Z)")
+# agent/media_input.py:65,435,437,478. Video frames have an extra text label after the hints.
+HERMES_HINTS = re.compile(
+    r"\n\n\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]"
+    r"(?:\n\[(?:(?:Image|Audio|Video) attached(?: at)?: |Video frames from )[^\n]+\])*\Z"
+)
+# agent/turn_iteration_prep.py:423 and agent/interrupt_control.py:204.
+CORRECTION = "\n\nUser correction during the turn: "
+ADDITIONAL = "\n\n[Additional user correction]\n"
+
+
+def slash_command(text):
+    # Hermes 1.1.1 cli.py:705-709, hermes_cli/cli_tui_runtime_mixin.py:173.
+    return text.startswith("/") and "/" not in text.split()[0][1:]
+
+
+def without_notes(text):
+    # speech/synthesis/streaming.py:55, hermes_cli/cli_chat_turn_mixin.py:562.
+    text = text.removeprefix("[Note: the user interrupted your previous spoken reply before it finished.]\n\n")
+    for note in (HERMES_SKILLS_NOTE, HERMES_MODEL_NOTE):
+        if match := note.match(text):
+            text = text[match.end():]
+    return text
+
+
+def message_text(content):
+    if isinstance(content, str):
+        return content
+    # agent/image_routing.py:691. Never stringify a part or use a media URL as text.
+    if (isinstance(content, list) and content and isinstance(content[0], dict)
+            and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)
+            and any(isinstance(p, dict) and p.get("type") in ("image_url", "input_audio") for p in content)):
+        return "\n".join(p["text"] for p in content if isinstance(p, dict)
+                         and p.get("type") == "text" and isinstance(p.get("text"), str))
+    return ""
+
+
+def without_media(text, *, media=None):
+    kinds = set()
+    if isinstance(media, list):
+        for part in media:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "image_url":
+                kinds.add("image")
+            elif part.get("type") == "input_audio":
+                kinds.add("audio")
+            elif part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].startswith("[Video frames from "):
+                kinds.add("video")
+    while match := HERMES_IMAGE.match(text) or HERMES_CLIPS.match(text):
+        kind = "image" if match.re is HERMES_IMAGE else ("audio" if match[1] == "an audio file" else "video")
+        # The sandbox notice lacks a path. Its paired file line may supply one.
+        if (kind not in kinds and not (match["path"] or "").startswith("/")
+                and not (match["path"] is None and text.startswith("[User attached image: /", match.end()))):
+            break
+        kinds.add(kind)
+        text = text[match.end():]
+    if hints := HERMES_HINTS.search(text):
+        # A clean hook caption can itself end in a quoted hint. Only strip the
+        # suffix present at the end of the native text parts.
+        if (isinstance(media, list) and message_text(media).endswith(text)
+                and all(line.split()[0][1:].lower() in kinds for line in hints[0].splitlines() if line)):
+            text = text[:hints.start()]
+    text = HERMES_ATTACHES.split(text, maxsplit=1)[0]
+    while line := HERMES_FILE.match(text):
+        if line[1] and line[1] not in kinds:
+            break
+        text = text[line.end():]
+        if HERMES_ATTACHES.match(text):
+            return ""
+    return text
+
+
+def typed_words(text, joined=False, *, media=None):
+    original = without_notes(text)
+    text = without_media(original, media=media)
+    # agent/image_routing.py:690,703 and agent/media_input.py:443,480.
+    # hermes_cli/gateway_agent.py:949 drops the hint from the hook caption.
+    if (isinstance(media, list) and text in ("What do you see in this image?", "What's in this attachment?")
+            and HERMES_HINTS.search(message_text(media))):
+        return ""
+    if joined:  # gateway/session_queue_batch.py:125
+        return "\n\n".join(typed_words(part) for part in text.split("\n\n"))
+    return text
+
+
+def corrections(rows, combined, initial, root):
+    """A redirect has no owner of its own. Require the admitted root and the exact hook echo."""
+    result = []
+    owner = root.get("display_metadata")
+    if not isinstance(owner, dict):
+        return None
+    seen = {i for i in (root.get("platform_message_id"), owner.get("submission_id")) if isinstance(i, str)}
+    for position, row in enumerate(rows):
+        marks = row.get("display_metadata", {})
+        text = row.get("content")
+        if (not isinstance(marks, dict) or set(marks) - {"submission_id", "submission_ids"}
+                or row.get("display_kind") or row.get("platform_message_id") or not isinstance(text, str)):
+            return None
+        if not marks:
+            # 1.0.8 agent/conversation_loop.py:88,356,368-370 has no submission ID.
+            # Require its API-only checkpoint as well as the echo, and key each correction
+            # by its position in this admission (agent/interrupt_control.py:190-191).
+            checkpoint = row.get("api_content")
+            if (not isinstance(checkpoint, str) or not checkpoint.startswith(
+                    "[Context from the interrupted assistant response]\n"
+                    "[This response was interrupted by a user correction.]\n\n")
+                    or not checkpoint.endswith("\n\n" + text)):
+                return None
+            key = f"{root.get('platform_message_id')}:redirect:{position}:"
+            ids = [hashlib.sha256(f"{key}{i}".encode()).hexdigest()[:32] for i in range(text.count(ADDITIONAL) + 1)]
+            marks = {"submission_id": ids[0], "submission_ids": ids}
+        ids = marks.get("submission_ids", [marks.get("submission_id")])
+        if (not isinstance(ids, list) or ids[:1] != [marks.get("submission_id")]
+                or not all(isinstance(i, str) and MESSAGE_ID.fullmatch(i) for i in ids)
+                or len(set(ids)) != len(ids) or seen.intersection(ids)):
+            return None
+        seen.update(ids)
+        pieces = text.split(ADDITIONAL) if len(ids) > 1 else [text]
+        if len(pieces) != len(ids):
+            return None
+        for submission, piece in zip(ids, pieces):
+            words = typed_words(piece)
+            if not words.strip() or slash_command(words) or HERMES_OPENINGS.match(words):
+                return None
+            result.append((submission, row.get("timestamp"), words, row.get("_row_id")))
+    suffix = "".join(CORRECTION + row["content"] for row in rows)
+    return result if initial + suffix == combined else None
+
+
 # Hermes adds these to a typed message; none of them changes what the person wrote.
 KNOWN_MARKS = {"presentation", "submission_ids", "title_preview", "reply_to", "reply_expected"}
 # Reloaded copies of this plugin share one warning per process.
 _METADATA_WARNING = vars(logging.getLogger("brain.hermes")).setdefault("_local_metadata_warning", Lock())
 
 
-def typed_words(text):
-    return HERMES_FILE.sub("", HERMES_ATTACHED.split(text, maxsplit=1)[0])
-
-
 def same_message(content, typed):
-    """Whether this row of the chat history holds exactly the typed message, or it behind the note about /model."""
-    if content == typed:
+    text = message_text(content)
+    if text == typed or without_notes(text) == typed:
         return True
-    note = HERMES_MODEL_NOTE.match(content) if isinstance(content, str) else None
-    return note is not None and content[note.end():] == typed
+    return without_media(without_notes(text), media=content) == typed
 
 
 def known_form(row, data):
@@ -92,6 +232,10 @@ def known_form(row, data):
     return str(viewer) == data["gateway_input_owner"] and viewer.version == 5
 
 
+def missed():
+    logging.getLogger(__name__).warning("Brain did not save this typed message.")
+
+
 def foreground_message(session_id, sender_id, platform, parent_session_id, user_message, history):
     if not hasattr(os, "getuid"):
         return None
@@ -102,39 +246,45 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
         or parent_session_id
         or not isinstance(session_id, str)
         or not LOCAL_SESSION.fullmatch(session_id)
-        or not isinstance(history, list)
-        or not history
         or not isinstance(user_message, str)
-        or not typed_words(user_message).strip()
-        or "\x00" in user_message
-        or user_message.lstrip().startswith("/")
-        or len(user_message) > MAX_BYTES
+        or not user_message.strip()
+        or slash_command(user_message)
     ):
         return None
-    try:
-        if len(user_message.encode()) > MAX_BYTES:
-            return None
-    except UnicodeEncodeError:
+    row = history[-1] if isinstance(history, list) and history else None
+    if not isinstance(row, dict) or row.get("role") != "user":
+        missed()
         return None
-    row = history[-1]
-    if not isinstance(row, dict) or row.get("role") != "user" or not same_message(row.get("content"), user_message):
+    if row.get("display_kind"):
         return None
     data = row.get("display_metadata")
-    # Accepted direct submissions carry two distinct host-minted IDs and a viewer owner UUID.
-    # System notices, attachments and worker deliveries carry different metadata or content.
-    if row.get("display_kind") or not isinstance(data, dict) or data.get("presentation") == "notice":
+    if not isinstance(data, dict):
+        data = {}
+    if data.get("presentation") == "notice":
         return None
-    # What Hermes writes itself is never the person's own words, also not as one part of a joined row.
-    parts = user_message.split("\n\n") if "submission_ids" in data else [user_message]
-    if any(HERMES_OPENINGS.match(part) for part in parts):
+    joined = "submission_ids" in data
+    words = typed_words(user_message, joined, media=row.get("content"))
+    if not words.strip():
+        plain = without_notes(user_message).lstrip()
+        if not plain or HERMES_ATTACHES.match(plain):
+            missed()
+        return None
+    if any(HERMES_OPENINGS.match(part) for part in (words.split("\n\n") if joined else [words])):
+        missed()
         return None
     # Read exactly the current session metadata via Hermes's public storage interface.
     # One-shot sessions also advertise platform "cli", but have source "oneshot".
-    with open_persistence_reader(profile_scope().profile_dir) as reader:
-        current = reader.sessions.get(session_id)
+    try:
+        with open_persistence_reader(profile_scope().profile_dir) as reader:
+            current = reader.sessions.get(session_id)
+    except Exception:
+        missed()
+        return None
+    if current is None:
+        missed()
+        return None
     if (
-        current is None
-        or current.source not in {"cli", "local"}
+        current.source not in {"cli", "local"}
         or current.parent_session_id
         or current.user_id != owner
     ):
@@ -148,17 +298,26 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
         or origin.get("thread_id")
     ):
         return None
+    try:
+        valid = "\x00" not in user_message and len(user_message.encode()) <= MAX_BYTES
+    except UnicodeEncodeError:
+        valid = False
+    if not valid or not same_message(row.get("content"), user_message):
+        missed()
+        return None
     if not known_form(row, data):
         if _METADATA_WARNING.acquire(blocking=False):
             logging.getLogger(__name__).warning(
                 "Brain saved nothing: this version of Hermes marks messages in a way that Brain "
                 "does not know yet. Update the Brain plugin."
             )
+        else:
+            missed()
         return None
     return row["platform_message_id"], row["timestamp"]
 
 
-def final_text(history, native_id, reply):
+def final_text(history, native_id, reply, *, redirected=False):
     if (
         not isinstance(reply, str)
         or not reply.strip()
@@ -196,7 +355,7 @@ def final_text(history, native_id, reply):
     owner = next(
         (m for m in reversed(history[:-1]) if isinstance(m, dict) and m.get("role") == "user"), None
     )
-    if not owner or owner.get("platform_message_id") != native_id:
+    if not owner or (not redirected and owner.get("platform_message_id") != native_id):
         return None
     return reply
 
@@ -206,9 +365,14 @@ class PendingTurn:
     native_id: str
     timestamp: float
     generation: int | None
-    query: str
+    words: str
     user_digest: bytes | None
     observation_generation: int
+    prior_ref: str | None = None
+    hermes_row: int | None = None
+    can_replay: bool = False
+    retryable: bool = False
+    redirected: bytes | None = None
     route: str | None = None
     request_id: str | None = None
     tool_round: bool = False
@@ -219,6 +383,10 @@ class PendingTurn:
     completed: bytes | None = None
     footer: str = ""
     local_receipt: str = ""
+
+    @property
+    def query(self):
+        return self.words if not self.redirected and len(self.words) <= 4096 else ""
 
 
 def digest(text):
@@ -267,15 +435,21 @@ def register(ctx):
         key = turn_key(session_id, turn_id, platform)
         if not key:
             return
+        user_message = message_text(user_message)
         admitted = foreground_message(
             session_id, sender_id, platform, parent_session_id, user_message, conversation_history
         )
         if admitted is None:
             return
-        state = storage.status()
+        row = conversation_history[-1] if conversation_history else {}
+        words = typed_words(user_message, "submission_ids" in (row.get("display_metadata") or {}),
+                            media=row.get("content"))
+        state = storage.status(session=session_id, words=words)
         authorized = (state["enabled"] and state.get("approved_route") is not None
                       and state.get("approved_route") == state.get("observed_route")
                       and ctx.redact_text(user_message, force=True) == user_message)
+        if not authorized and state["enabled"]:
+            missed()
         if authorized:
             usage.report("hermes", "ready")
         native_id, timestamp = admitted
@@ -285,14 +459,18 @@ def register(ctx):
             # An ungranted foreground turn observes the next successful destination only.
             pending[key] = PendingTurn(
                 native_id, timestamp, state["generation"] if authorized else None,
-                typed_words(user_message) if authorized and len(user_message) <= 4096 else "",
+                words if authorized else "",
                 digest(user_message) if authorized else None, state["generation"],
+                prior_ref=state.get("prior_ref") if authorized else None,
+                can_replay=(isinstance(row.get("content"), list)
+                            or without_notes(message_text(row.get("content"))) != message_text(row.get("content"))),
             )
         # Never put an Original, excerpt, or stored text in the host's input history.
 
     def reject(turn, *, unknown_recipient=True):
         # A failed, overlapping or unaccounted request cannot be repaired later in this turn.
         turn.rejected = True
+        turn.retryable = False
         turn.recognized = False
         turn.in_flight = False
         turn.completed = None
@@ -310,23 +488,50 @@ def register(ctx):
         return turn.rejected
 
     def pre_request(session_id="", platform="", turn_id="", api_request_id="", provider=None,
-                    base_url=None, api_mode=None, api_call_count=None, retry_count=None):
+                    base_url=None, api_mode=None, api_call_count=None, retry_count=None,
+                    user_message=None, conversation_history=None):
         key = turn_key(session_id, turn_id, platform)
         route = dispatch_route(provider, base_url, api_mode)
         with lock:
             turn = pending.get(key)
+            if turn is None:
+                return
+            # agent/conversation_loop.py:1762 reuses the request ID when
+            # turn_iteration_prep.py:541 refunds an interrupted iteration. Verify
+            # the correction against the original digest and rows again at completion.
+            same_request = (route and route == turn.route and api_request_id == turn.request_id
+                            and type(api_call_count) is int and api_call_count == turn.attempts
+                            and type(retry_count) is int and isinstance(user_message, str))
+            if (same_request and turn.retryable and retry_count >= 0
+                    and turn.user_digest == digest(user_message)):
+                # A picture or /model transition can force a replay without earlier reasoning.
+                turn.retryable = turn.rejected = False
+                turn.in_flight = True
+                return
             if skipped(turn, route):
+                return
+            if (same_request and turn.in_flight and retry_count == 0 and CORRECTION in user_message
+                    and isinstance(conversation_history, list) and conversation_history
+                    and isinstance(conversation_history[-1], dict)
+                    and conversation_history[-1].get("role") == "user"
+                    and isinstance(conversation_history[-1].get("content"), str)
+                    and user_message.endswith(CORRECTION + conversation_history[-1]["content"])):
+                turn.redirected = digest(user_message)
                 return
             if (not route or type(api_call_count) is not int or api_call_count != turn.attempts + 1
                     or not isinstance(api_request_id, str) or not 0 < len(api_request_id) <= 512
                     or type(retry_count) is not int or retry_count != 0 or turn.in_flight
                     or (turn.attempts and (not turn.tool_round or turn.route != route
                                           or turn.request_id == api_request_id))):
-                # A correction typed during an answer stops the open request and sends the next one to the
-                # same recipient. Keep the consent, but not this turn.
                 reject(turn, unknown_recipient=not (turn.in_flight and route == turn.route))
                 return
             if not turn.attempts:
+                # agent/session_persistence.py:514 stamps the row before turn_api_request.py:94.
+                # A hard interrupt has no later post_llm_call with the row.
+                if isinstance(conversation_history, list):
+                    turn.hermes_row = next((m.get("_row_id") for m in reversed(conversation_history)
+                        if isinstance(m, dict) and m.get("role") == "user"
+                        and m.get("platform_message_id") == turn.native_id), None)
                 state = storage.status()
                 if state["generation"] != turn.observation_generation:
                     reject(turn)
@@ -396,6 +601,7 @@ def register(ctx):
                       and turn.request_id == api_request_id and type(api_call_count) is int
                       and api_call_count == turn.attempts)
             reject(turn, unknown_recipient=not paired)
+            turn.retryable = paired and turn.can_replay and turn.attempts == 1
 
     def append_original(response_text="", session_id="", platform="", turn_id="", **_):
         key = turn_key(session_id, turn_id, platform)
@@ -436,6 +642,42 @@ def register(ctx):
             turn.footer = "\n\nSeparate matches in the Brain Local Memory dashboard: " + " · ".join(links[:3])
             return response_text + turn.footer
 
+    def capture(turn, session_id, row, extra=(), reply=None):
+        state = storage.observe_route(turn.route, expected_generation=turn.observation_generation)
+        if (turn.generation is None or not state["enabled"] or state["generation"] != turn.generation
+                or state["approved_route"] != turn.route or state["observed_route"] != turn.route
+                or (reply and ctx.redact_text(reply, force=True) != reply)):
+            if turn.words:
+                missed()
+            return
+
+        def rewound(previous):
+            # Hermes rewinds /retry and /undo in place. Check visibility only, never read an old chat.
+            with open_persistence_reader(profile_scope().profile_dir) as reader:
+                old = reader.messages.message_storage_state(previous)
+            return (old is not None and old.session_id == session_id and not old.superseded
+                    and old.visibility.value == "rewound")
+
+        root = turn.native_id, turn.timestamp, turn.words, row.get("_row_id", turn.hermes_row)
+        for native, stamp, words, row_id in (root, *extra):
+            kwargs = {}
+            if native == turn.native_id and turn.prior_ref:
+                kwargs["prior_ref"] = turn.prior_ref
+            if type(row_id) is int and row_id > 0:
+                kwargs.update(hermes_row=row_id, rewound=rewound)
+            saved = storage.remember_turn(session_id, native, stamp, words,
+                route=turn.route, expected_generation=turn.generation, **kwargs)
+            if saved is None:
+                missed()
+                generation = None
+                continue
+            _, generation = saved
+            if generation is None and state.get("include_replies"):
+                missed()
+                return
+        if generation is not None and reply:
+            storage.remember_reply(session_id, native, stamp, generation, reply, route=turn.route)
+
     def after_model(session_id="", platform="", turn_id="", user_message=None,
                     assistant_response=None, conversation_history=None, **_):
         key = turn_key(session_id, turn_id, platform)
@@ -443,14 +685,26 @@ def register(ctx):
             turn = pending.pop(key, None)
         if turn is None:
             return
-        if turn.rejected:
+        if turn.rejected or not turn.recognized or not turn.completed or turn.in_flight:
+            if not turn.rejected:
+                reject(turn)
+            if turn.words:
+                missed()
             return
-        if not turn.recognized or not turn.completed or turn.in_flight:
-            reject(turn)
-            return
-        reply = final_text(conversation_history, turn.native_id, assistant_response)
-        if reply is None:
-            reject(turn)
+        users = [m for m in conversation_history or [] if isinstance(m, dict) and m.get("role") == "user"]
+        root = next((i for i in reversed(range(len(users))) if users[i].get("platform_message_id") == turn.native_id), None)
+        combined = message_text(user_message)
+        extra = []
+        if root is not None and root < len(users) - 1:
+            original = message_text(users[root].get("content"))
+            extra = corrections(users[root + 1:], combined, original, users[root])
+            combined = original
+        reply = final_text(conversation_history, turn.native_id, assistant_response, redirected=bool(extra))
+        if (reply is None or root is None or extra is None or bool(turn.redirected) != bool(extra)
+                or (extra and digest(message_text(user_message)) != turn.redirected)):
+            reject(turn, unknown_recipient=not turn.redirected)
+            if turn.words:
+                missed()
             return
         # The host persists the transformed visible final. Never save these navigation words.
         local_only = bool(turn.local_receipt) and reply == turn.local_receipt
@@ -458,23 +712,27 @@ def register(ctx):
             if turn.footer and reply.endswith(turn.footer):
                 reply = reply[:-len(turn.footer)]
             if digest(reply) != turn.completed:
-                # A settled same-route tool sequence may render a host-authored summary.
-                # Preserve its previous consent and skip the unverifiable final.
                 reject(turn, unknown_recipient=turn.attempts == 1)
+                if turn.words:
+                    missed()
                 return
-        state = storage.observe_route(turn.route, expected_generation=turn.observation_generation)
-        if (turn.generation is None or not state["enabled"] or state["generation"] != turn.generation
-                or state["approved_route"] != turn.route or state["observed_route"] != turn.route
-                or not isinstance(user_message, str) or digest(user_message) != turn.user_digest
-                or (not local_only and ctx.redact_text(reply, force=True) != reply)):
+        if turn.user_digest and (digest(combined) != turn.user_digest or any(
+                type(stamp) not in (int, float) or not turn.timestamp <= stamp <= time.time() + 2
+                or "\x00" in text or len(text.encode()) > MAX_BYTES or ctx.redact_text(text, force=True) != text
+                for _, stamp, text, _ in extra)):
+            missed()
             return
-        _, generation = storage.remember_turn(
-            session_id, turn.native_id, turn.timestamp, typed_words(user_message),
-            route=turn.route, expected_generation=turn.generation,
-        )
-        if generation is not None and not local_only:
-            storage.remember_reply(session_id, turn.native_id, turn.timestamp, generation, reply,
-                                   route=turn.route)
+        capture(turn, session_id, users[root], extra, None if local_only else reply)
+
+    def session_end(session_id="", platform="", turn_id="", interrupted=False, **_):
+        # agent/turn_finalizer.py:846,978 skips post_llm_call on a hard interrupt.
+        with lock:
+            turn = pending.pop(turn_key(session_id, turn_id, platform), None)
+        if turn and turn.words:
+            if interrupted and turn.in_flight and turn.generation is not None and not turn.redirected:
+                capture(turn, session_id, {})
+            else:
+                missed()
 
     ctx.register_tool(
         name="brain_add_memory",
@@ -493,3 +751,4 @@ def register(ctx):
     ctx.register_hook("api_request_error", request_error)
     ctx.register_hook("transform_llm_output", append_original)
     ctx.register_hook("post_llm_call", after_model)
+    ctx.register_hook("on_session_end", session_end)

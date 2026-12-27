@@ -12,7 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
+import hermes_yaml
 from plugins.plugin_storage import plugin_data_dir, plugin_db
+from ruamel.yaml.error import YAMLError
 
 if __package__:
     from .direct_voice import recorded_voice
@@ -56,7 +58,7 @@ def private_db():
 
 
 def _config_stamp():
-    """Private change signal for the current stock profile. Never read config contents."""
+    """Keep the published plugin's change signal valid on rollback."""
     path = plugin_data_dir(NAME).parents[1] / "config.yaml"
     try:
         entry = path.lstat()
@@ -74,12 +76,48 @@ def _config_stamp():
                        for s in (entry, target)], separators=(",", ":"))
 
 
+def _settings_digest(stamp):
+    """Hash the raw settings, without resolving environment references or retaining their values."""
+    if stamp is None:
+        return None
+    try:
+        config = {}
+        if stamp != "absent":
+            path = plugin_data_dir(NAME).parents[1] / "config.yaml"
+            config = hermes_yaml.safe_load(path.read_bytes())
+            if _config_stamp() != stamp:
+                return None
+            if config is None:
+                config = {}
+            if not isinstance(config, dict):
+                return None
+        # agent/onboarding.py:210-226 writes only onboarding.seen.<flag>, creating both maps as needed.
+        onboarding = config.get("onboarding")
+        if isinstance(onboarding, dict):
+            config["onboarding"] = {k: v for k, v in onboarding.items() if k != "seen"}
+            if not config["onboarding"]:
+                del config["onboarding"]
+        return hashlib.sha256(hermes_yaml.safe_dump(config, sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError, TypeError, YAMLError, RecursionError):
+        return None
+
+
 def _retire_changed_observation(db):
     stamp = _config_stamp()
-    (enabled,) = db.execute("SELECT enabled FROM consent WHERE id=1").fetchone()
+    enabled, observed, old, digest = db.execute(
+        "SELECT enabled,observed_route,observed_config,settings_digest FROM consent WHERE id=1"
+    ).fetchone()
+    if observed is None or (stamp is not None and old == stamp and digest is not None):
+        return stamp, False
+    # Upgrade a published grant only while its file stamp still matches. An absent file was empty.
+    current = _settings_digest(stamp)
+    if digest is None and old == "absent":
+        digest = _settings_digest(old)
+    if current is not None and (old == stamp or current == digest):
+        db.execute("UPDATE consent SET observed_config=?,settings_digest=? WHERE id=1", (stamp, current))
+        return stamp, False
     changed = db.execute("""UPDATE consent SET observed_route=NULL,observed_config=NULL,enabled=0,
-                       assistant_since=NULL,generation=generation+1 WHERE id=1 AND observed_route IS NOT NULL
-                       AND (? IS NULL OR observed_config IS NOT ?)""", (stamp, stamp)).rowcount
+                       settings_digest=NULL,assistant_since=NULL,generation=generation+1 WHERE id=1""").rowcount
     if changed and enabled:
         # Nothing in the chat shows that memory went off. This change happens once, so the line does too.
         logging.getLogger(__name__).warning(
@@ -185,6 +223,11 @@ def database():
                           BEGIN DELETE FROM promise_witness WHERE reply_id=OLD.id OR offered_id=OLD.id; END""")
             if "observed_config" not in {r[1] for r in db.execute("PRAGMA table_info(consent)")}:
                 db.execute("ALTER TABLE consent ADD COLUMN observed_config TEXT")
+            if "settings_digest" not in {r[1] for r in db.execute("PRAGMA table_info(consent)")}:
+                db.execute("ALTER TABLE consent ADD COLUMN settings_digest TEXT")
+            if "hermes_row" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
+                db.execute("ALTER TABLE memories ADD COLUMN hermes_row INTEGER")
+                db.execute("CREATE INDEX memories_hermes_row ON memories(session_id,hermes_row)")
             _, retired = _retire_changed_observation(db)
             if retired:
                 # A stale positive POST must return an error, but that error must never
@@ -296,9 +339,22 @@ def summary(db):
     }
 
 
-def status():
+def _last_matching_prompt(db, session, route, text, *, exclude=None):
+    # Compare only the last prompt saved in this chat, even if it lacked a
+    # Hermes row number. A later return to older words is a new message.
+    return db.execute("""SELECT id,hermes_row FROM memories
+        WHERE rowid=(SELECT max(rowid) FROM memories WHERE session_id=? AND speaker='human' AND id IS NOT ?)
+        AND capture_route=? AND text=?""", (session, exclude, route, text)).fetchone()
+
+
+def status(*, session=None, words=None):
     with database() as db:
-        return summary(db)
+        state = summary(db)
+        if session and words and state["enabled"]:
+            prior = _last_matching_prompt(db, session, state["approved_route"], words)
+            if prior:
+                state["prior_ref"] = prior[0]
+        return state
 
 
 def _valid_route(route):
@@ -324,16 +380,36 @@ def observe_route(route, *, expected_generation=None):
             current = db.execute("SELECT generation FROM consent WHERE id=1").fetchone()[0]
             if type(expected_generation) is not int or current != expected_generation:
                 return summary(db)
-        if stamp is None:
+        if db.execute("SELECT observed_route FROM consent WHERE id=1").fetchone()[0] == route:
+            return summary(db)
+        digest = _settings_digest(stamp) if route else None
+        if digest is None:
             route = None
-        db.execute("""UPDATE consent SET observed_route=?,observed_config=?,enabled=0,assistant_since=NULL,
+        db.execute("""UPDATE consent SET observed_route=?,observed_config=?,settings_digest=?,enabled=0,assistant_since=NULL,
                        generation=generation+1 WHERE id=1 AND observed_route IS NOT ?""",
-                   (route, stamp if route else None, route))
+                   (route, stamp if route else None, digest, route))
         return summary(db)
 
 
-def change(action, generation, *, reviewed_route=None):
-    if action not in {"approve", "approve_conversation", "disable", "erase"} or type(generation) is not int:
+def _erase_originals(db, *refs):
+    for ref in refs:
+        rows = db.execute("SELECT rowid,text FROM memories WHERE id=? OR replay_of=?", (ref, ref)).fetchall()
+        if not rows:
+            raise ValueError("Original unavailable")
+        db.executemany("INSERT INTO memory_search(memory_search,rowid,text) VALUES('delete',?,?)", rows)
+        db.execute("DELETE FROM alfred_sources WHERE id=?", (ref,))
+        db.execute("DELETE FROM memories WHERE id=? OR replay_of=?", (ref, ref))
+    # FTS5 deletion alone retains the words in old segments and deletion markers.
+    db.execute("INSERT INTO memory_search(memory_search) VALUES('optimize')")
+
+
+def _truncate_wal():
+    with closing(private_db()) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def change(action, generation, *, reviewed_route=None, ref=None):
+    if action not in {"approve", "approve_conversation", "disable", "erase", "erase_one"} or type(generation) is not int:
         raise ValueError("Invalid memory action")
     with database() as db:
         current = summary(db)
@@ -342,26 +418,29 @@ def change(action, generation, *, reviewed_route=None):
         approve = action in {"approve", "approve_conversation"}
         if approve and (not _valid_route(reviewed_route) or current["observed_route"] != reviewed_route):
             raise ValueError("Review the current verified model recipient.")
-        if action == "erase":
+        if action == "erase_one" or ref is not None:
+            if action != "erase_one" or not isinstance(ref, str) or not REF.fullmatch(ref):
+                raise ValueError("Invalid Original")
+            # The ref guards a repeated press. Removing one record does not
+            # revoke the profile grant held by other turns already in flight.
+            _erase_originals(db, ref)
+        elif action == "erase":
             db.execute("INSERT INTO memory_search(memory_search) VALUES('delete-all')")
             db.execute("DELETE FROM promise_witness")
             db.execute("DELETE FROM memories")
             db.execute("DELETE FROM commitment_index_v2")
             db.execute("DELETE FROM alfred_sources")
             db.execute("DELETE FROM alfred_grants")
-        now = time.time()
-        db.execute(
-            """UPDATE consent SET enabled=?,generation=generation+1,since=?,assistant_since=?,
-               approved_route=? WHERE id=1""",
-            (
-                approve, now, now if action == "approve_conversation" else None,
-                reviewed_route if approve else None,
-            ),
-        )
+        if ref is None:
+            now = time.time()
+            db.execute(
+                """UPDATE consent SET enabled=?,generation=generation+1,since=?,assistant_since=?,
+                   approved_route=? WHERE id=1""",
+                (approve, now, now if action == "approve_conversation" else None, reviewed_route if approve else None),
+            )
         result = summary(db)
-    if action == "erase":
-        with closing(private_db()) as db:
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if action in {"erase", "erase_one"}:
+        _truncate_wal()
     return result
 
 
@@ -913,9 +992,11 @@ def remember(session, native_id, timestamp, text, *, route=None, expected_genera
     return remember_turn(session, native_id, timestamp, text, route=route, expected_generation=expected_generation)[0]
 
 
-def remember_turn(session, native_id, timestamp, text, *, offered=None, route=None, expected_generation=None):
+def remember_turn(session, native_id, timestamp, text, *, offered=None, route=None, expected_generation=None,
+                  hermes_row=None, rewound=None, prior_ref=None):
     return _turn(session, native_id, timestamp, text, offered=offered, route=route,
-                 expected_generation=expected_generation, capture=True)
+                 expected_generation=expected_generation, capture=True, hermes_row=hermes_row, rewound=rewound,
+                 prior_ref=prior_ref)
 
 
 def source_refs(session, native_id, timestamp, text, *, route=None, expected_generation=None):
@@ -926,19 +1007,25 @@ def source_refs(session, native_id, timestamp, text, *, route=None, expected_gen
     return tuple(dict.fromkeys(item.ref for item in offered))
 
 
-def _turn(session, native_id, timestamp, text, *, offered, route, expected_generation, capture):
+def _turn(session, native_id, timestamp, text, *, offered, route, expected_generation, capture,
+          hermes_row=None, rewound=None, prior_ref=None):
     if BRAIN_CREDENTIAL.search(text):
         return "", None
     key = source_id(session, native_id, "human")
     terms = words(text)
     promises = bool(PROMISE_QUESTION.search(text))
     cuts = []
+    replaced = False
     with database() as db:
         enabled, since, generation, assistant_since = db.execute(
             "SELECT enabled,since,generation,assistant_since FROM consent WHERE id=1"
         ).fetchone()
         if not _route_granted(db, route, expected_generation) or timestamp < since:
             return "", None
+        # An erase during a retry wins. Check in the same write transaction as
+        # the insert. A later resubmission starts without the erased reference.
+        if prior_ref and not db.execute("SELECT 1 FROM memories WHERE id=?", (prior_ref,)).fetchone():
+            return None
         replies = assistant_since is not None and timestamp >= assistant_since
         human_question = HUMAN_QUESTION.search(text)
         assistant_question = ASSISTANT_QUESTION.search(text)
@@ -1023,6 +1110,21 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
                 break
         if capture and not save_message(db, key, session, timestamp, text, "human", route=route):
             return "", None
+        if capture and type(hermes_row) is int and hermes_row > 0:
+            previous = _last_matching_prompt(db, session, route, text, exclude=key)
+            if previous and previous[1] is not None and previous[1] < hermes_row and rewound:
+                try:
+                    replaced = rewound(previous[1]) is True
+                except Exception:
+                    # A busy or unavailable Hermes store is not evidence of a rewind.
+                    replaced = False
+            if replaced:
+                answers = db.execute("SELECT id FROM memories WHERE owner_source=? AND capture_route=?",
+                                     (previous[0], route)).fetchall()
+                _erase_originals(db, *(ref for (ref,) in answers), previous[0])
+            db.execute("UPDATE memories SET hermes_row=? WHERE id=? AND hermes_row IS NULL", (hermes_row, key))
+    if replaced:
+        _truncate_wal()
     if capture and __package__:
         from . import usage
         if cuts:

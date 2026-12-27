@@ -1,6 +1,7 @@
 """Synthetic completions through the native hooks, with a real temporary Brain store."""
 
 import hashlib
+import inspect
 import importlib.util
 import os
 import sys
@@ -176,6 +177,74 @@ class DispatchConsent(unittest.TestCase):
         self.finish(turn, "Visible answer.")
         self.assertIsNone(plugin.storage.original(ref))
         self.assertEqual(plugin.storage.status()["count"], 0)
+
+    def test_erase_one_during_answers_keeps_both_running_chats(self):
+        state = self.approve()
+        old = self.prompt("The safe opens with zanzibar.")
+        self.dispatch(old, "Noted.")
+        self.finish(old, "Noted.")
+        ref = plugin.storage.source_id(old["session_id"], old["conversation_history"][0]["platform_message_id"], "human")
+        turns = [(self.prompt("Order twelve ropes.", old["session_id"]), "Twelve."),
+                 (self.prompt("The buoy is amber."), "Amber.")]
+        for turn, _ in turns:
+            self.hooks["pre_api_request"](**self.event(turn), retry_count=0)
+        plugin.storage.change("erase_one", state["generation"], ref=ref)
+        for turn, reply in turns:
+            self.hooks["post_api_request"](**self.event(turn), finish_reason="stop",
+                                            assistant_content_chars=len(reply), assistant_tool_call_count=0,
+                                            response=result_body(reply))
+            self.finish(turn, reply)
+        self.assertIsNone(plugin.storage.original(ref))
+        self.assertEqual([r["text"] for r in plugin.storage.export_originals()],
+                         ["Noted.", "Order twelve ropes.", "The buoy is amber.", "Twelve.", "Amber."])
+
+    def test_erase_one_during_retry_keeps_the_erased_words_out(self):
+        state = self.approve()
+        words = "Tie the violet pennant."
+        old = self.prompt(words)
+        old["conversation_history"][0]["_row_id"] = 1
+        self.dispatch(old, "Tied.")
+        self.finish(old, "Tied.")
+        sid = old["session_id"]
+        ref = plugin.storage.source_id(sid, old["conversation_history"][0]["platform_message_id"], "human")
+        retry = self.prompt(words, sid)
+        retry["conversation_history"][0]["_row_id"] = 3
+        self.hooks["pre_api_request"](**self.event(retry), retry_count=0)
+        plugin.storage.change("erase_one", state["generation"], ref=ref)
+        self.hooks["post_api_request"](**self.event(retry), finish_reason="stop",
+                                        assistant_content_chars=6, assistant_tool_call_count=0,
+                                        response=result_body("Again."))
+        with self.assertLogs(plugin.__name__) as logs:
+            self.finish(retry, "Again.")
+        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
+        self.assertEqual([r["text"] for r in plugin.storage.export_originals()], ["Tied."])
+        # An explicit resubmission after erasure is a fresh message.
+        fresh = self.prompt(words, sid)
+        self.dispatch(fresh, "Done.")
+        self.finish(fresh, "Done.")
+        self.assertEqual(self.human(), [words])
+
+    def test_erase_one_at_user_only_retry_save_checks_inside_the_write(self):
+        state = self.approve()
+        state = plugin.storage.change("approve", state["generation"], reviewed_route=state["observed_route"])
+        words = "Bind the indigo sail."
+        old = self.prompt(words)
+        self.dispatch(old, "Bound.")
+        self.finish(old, "Bound.")
+        sid = old["session_id"]
+        ref = plugin.storage.source_id(sid, old["conversation_history"][0]["platform_message_id"], "human")
+        retry = self.prompt(words, sid)
+        self.dispatch(retry, "Again.")
+        save = plugin.storage.remember_turn
+
+        def erase_before_save(*args, **kwargs):
+            plugin.storage.change("erase_one", state["generation"], ref=ref)
+            return save(*args, **kwargs)
+
+        with patch.object(plugin.storage, "remember_turn", erase_before_save), self.assertLogs(plugin.__name__) as logs:
+            self.finish(retry, "Again.")
+        self.assertEqual([r.getMessage() for r in logs.records], ["Brain did not save this typed message."])
+        self.assertEqual(self.human(), [])
 
     def test_untrusted_turn_cannot_change_approved_recipient_or_call_setup_with_authority(self):
         self.approve()
@@ -355,3 +424,251 @@ class DispatchConsent(unittest.TestCase):
                 (result_body(PLEDGE), "stop", len(PLEDGE)+10, 0),
                 ({"_truncated":True}, "stop", len(PLEDGE), 0)):
             self.assertIsNone(plugin.completed_text(body, reason, count, tool_count))
+
+    def live(self, words, *, content=None, marks=None, row_id=1, history=(), prior=None,
+             redirect=None, named=True, same_route=True, interrupted=False, rejected=False, reply="Fold once.", expect_match=False):
+        """agent/turn_context.py:1117, turn_api_request.py:88 and turn_finalizer.py:521,978 (1.1.1)."""
+        self.admitted.side_effect = FOREGROUND
+        sid, owner = "local-" + "a" * 64, f"uid:{os.getuid()}"
+        session = SimpleNamespace(source="cli", user_id=owner, parent_session_id=None,
+                                  origin=dict(platform="local", chat_type="dm", user_id=owner, chat_id=sid))
+        def row_state(rid):
+            if isinstance(prior, Exception):
+                raise prior
+            return SimpleNamespace(session_id=sid, superseded=False,
+                visibility=SimpleNamespace(value="rewound" if rid == prior else "active"))
+        reader = SimpleNamespace(sessions={sid: session}, messages=SimpleNamespace(message_storage_state=row_state))
+        meta = dict(submission_id=uuid4().hex, gateway_input_owner="735a7251-500e-54f6-b581-0ee03013f48f")
+        meta.update(marks or {})
+        row = dict(role="user", content=words if content is None else content, timestamp=time.time(),
+                   display_metadata=meta, platform_message_id=uuid4().hex)
+        rows = [*history, row]
+        turn = dict(platform="cli", session_id=sid, turn_id=uuid4().hex, model="fold", task_id=sid)
+
+        def request(req, retry=0):
+            # Hermes filters additive fields for narrow callbacks (hermes_cli/plugins_dispatch.py:331).
+            hook = self.hooks["pre_api_request"]
+            payload = dict(**req, retry_count=retry, user_message=words, conversation_history=list(rows))
+            hook(**{k: v for k, v in payload.items() if k in inspect.signature(hook).parameters})
+
+        with patch.object(plugin, "open_persistence_reader", return_value=nullcontext(reader)):
+            self.hooks["pre_llm_call"](**turn, sender_id=owner, parent_session_id="", user_message=words,
+                                       conversation_history=list(rows), is_first_turn=not history)
+            row["_row_id"] = row_id  # stamped at the first flush (agent/session_persistence.py)
+            request_id = turn["turn_id"] + ":api:1"  # agent/conversation_loop.py:1762
+            req = self.event(turn, attempt=request_id)
+            request(req)
+            if rejected:
+                self.hooks["api_request_error"](**req)
+                req = self.event(turn, attempt=request_id, url=A if same_route else B)
+                request(req, retry=1)
+            if interrupted:
+                self.hooks["on_session_end"](**turn, completed=False, failed=False, interrupted=True)
+                return row
+            if redirect is not None:
+                # agent/conversation_loop.py:338-354, interrupt_control.py:294, turn_iteration_prep.py:422,541.
+                rows += [dict(role="assistant", content="Unfinished"), dict(
+                    role="user", content=redirect, timestamp=time.time(), _row_id=row_id + 2,
+                    api_content="[Context from the interrupted assistant response]\n"
+                                "[This response was interrupted by a user correction.]\n\n" + redirect,
+                    display_metadata={"submission_id": uuid4().hex})]
+                if not named:  # 1.0.8, agent/conversation_loop.py:368-370
+                    del rows[-1]["display_metadata"]
+                words += "\n\nUser correction during the turn: " + redirect
+                req = self.event(turn, attempt=request_id, url=A if same_route else B)
+                request(req)
+            self.hooks["post_api_request"](**req, finish_reason="stop", assistant_content_chars=len(reply),
+                                            assistant_tool_call_count=0, response=result_body(reply))
+            if expect_match:
+                reply = self.show(turn, reply)
+                self.assertIn("Separate matches", reply)
+            else:
+                row["content"] = words if redirect is None else row["content"]
+            rows.append(dict(role="assistant", content=reply))
+            self.hooks["post_llm_call"](**turn, assistant_response=reply, user_message=words, conversation_history=rows)
+            self.hooks["post_llm_call"](**turn, assistant_response=reply, user_message=words, conversation_history=rows)
+        return row
+
+    def human(self):
+        return [m["text"] for m in plugin.storage.export_originals() if m["role"] == "human"]
+
+    def test_native_and_described_images_keep_only_caption(self):
+        self.approve()
+        text = "Which crease?  🪁\nSecond line."
+        parts = [dict(type="text", text=text + "\n\n[Image attached at: /fold/x.png]"),
+                 dict(type="image_url", image_url={"url": "data:image/png;base64,SU5LRg=="})]
+        description = ("[The user attached an image. Here's what it contains:\nSecret drawing\n\nred]\n"
+                       "[If you need a closer look, use vision_analyze with image_url: /fold/a [1].png]\n\n")
+        self.live(text, content=parts)
+        self.live(parts, row_id=3)
+        self.live(description * 2 + text, row_id=5)
+        self.live(description + "[User attached image: x.png]", row_id=7)
+        self.assertEqual(self.human(), [text] * 3)
+        self.assertNotRegex(str(plugin.storage.export_originals()), "drawing|png|SU5LRg")
+
+    def test_native_default_is_silent_and_plain_quote_is_saved(self):
+        self.approve()
+        prompt = "What do you see in this image?"
+        parts = [dict(type="text", text=prompt + "\n\n[Image attached at: /fold/x.png]"),
+                 dict(type="image_url", image_url={"url": "data:image/png;base64,SU5LRg=="})]
+        self.live(prompt)
+        with self.assertNoLogs():
+            self.live(prompt, content=parts, row_id=2)
+            self.live(parts, row_id=3)
+        quote = "Keep this line:\n\n[Image attached: sketch of the pier]"
+        parts[0]["text"] = quote + "\n\n[Image attached at: /fold/x.png]"
+        self.live(quote, content=parts, row_id=5)
+        self.assertEqual(self.human(), [prompt, quote])
+
+    def test_busy_redirect_and_queue_save_separate_messages_once(self):
+        self.approve()
+        self.live("Green sail.", redirect="Gold sail.")
+        self.live("Next keel.", row_id=5)
+        self.assertEqual(self.human(), ["Green sail.", "Gold sail.", "Next keel."])
+        self.assertNotIn("Unfinished", str(plugin.storage.export_originals()))
+        self.assertTrue(plugin.storage.status()["enabled"])
+        self.live("Old route.", row_id=8, redirect="Another route.", same_route=False)
+        self.assertFalse(plugin.storage.status()["enabled"])
+        self.assertEqual(len(self.human()), 3)
+
+    def test_interrupt_without_final_keeps_only_human_prompt(self):
+        self.approve()
+        self.live("Cut short.", interrupted=True)
+        self.live("Next fold.", row_id=2)
+        self.assertEqual(self.human(), ["Cut short.", "Next fold."])
+        self.assertEqual(plugin.storage.status()["count"], 3)
+
+    def test_pasted_screenshot_transcripts_survive_an_unrelated_undo(self):
+        self.approve()
+        caption = "Log excerpt"
+        pasted = caption + "\n\n[Image attached at: /tmp/a.png]\n[screenshot]"
+        self.live(pasted)
+        self.live(caption, row_id=3)
+        self.live(pasted, row_id=5, prior=3)
+        self.live("Different caption.", row_id=7)
+        self.live(pasted, row_id=9, prior=7)
+        self.assertEqual(self.human(), [pasted, caption, pasted, "Different caption.", pasted])
+
+    def test_after_photo_undo_a_text_row_keeps_its_entire_suffix(self):
+        self.approve()
+        caption = "风筝的尾巴是丝绸。"
+        shown = caption + "\n\n[Image attached at: /fold/kite.png]"
+        parts = [dict(type="text", text=shown), dict(type="image_url", image_url={"url": "data:,"})]
+        self.live(caption, content=parts)
+        self.assertEqual(self.human(), [caption])
+        self.assertNotIn("/fold/", str(plugin.storage.export_originals()))
+        previous = 1
+        expected = [caption]
+        for suffix in ("kite.png]\n[screenshot]", "other.png]\n[screenshot]", "other.png]", "kite.png]"):
+            flat = caption + "\n\n[Image attached at: /fold/" + suffix
+            self.live(flat, row_id=previous + 2, prior=previous, reply="Fresh answer.")
+            expected.append(flat)
+            self.assertEqual(self.human(), expected)
+            previous += 2
+        self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
+
+    def test_only_exact_retry_replaces_rewound_turn(self):
+        self.approve()
+        first = self.live("Ordinary fold.")
+        copy = plugin.storage.original(plugin.storage.source_id("local-" + "a"*64, first["platform_message_id"], "human"))
+        self.live("Ordinary fold.", row_id=3, history=[first])
+        self.live("Ordinary fold.", row_id=5, history=[first], prior=3, reply="New answer.")
+        self.assertEqual(self.human(), ["Ordinary fold."] * 2)
+        self.live("Changed fold.", row_id=7, history=[first], prior=5, reply="Last answer.")
+        self.assertEqual(self.human(), ["Ordinary fold.", "Ordinary fold.", "Changed fold."])
+        self.assertEqual(plugin.storage.original(copy["id"]), copy)
+        self.assertEqual(plugin.storage.status()["count"], 6)
+        self.assertIn("New answer.", str(plugin.storage.export_originals()))
+
+    def test_retry_after_interrupt_and_unreadable_history(self):
+        self.approve()
+        self.live("Cut short.", interrupted=True)
+        self.live("Cut short.", prior=1, row_id=3)
+        self.assertEqual(self.human(), ["Cut short."])
+        self.live("Cut short.", prior=RuntimeError("locked"), row_id=5)
+        self.assertEqual(self.human(), ["Cut short."] * 2)
+        self.live("Changed.", prior=5, row_id=7)
+        self.assertEqual(self.human(), ["Cut short."] * 2 + ["Changed."])
+
+    def test_plain_labels_and_paths_keep_exact_bytes(self):
+        self.approve()
+        messages = ["/srv/pier/notes says the pier is green, keep that.", "[User attached image: 風]",
+                    "First.\n\n[Image attached: sketch of the north pier]",
+                    "Second.\n\n[Audio attached: wind]\n[Video attached at: dock]"]
+        for index, line in enumerate(messages):
+            self.live(line, row_id=index*2+1)
+        self.live("/model small", row_id=11)
+        self.assertEqual([m.encode() for m in self.human()], [m.encode() for m in messages])
+
+    def test_erasing_a_question_keeps_its_reply_and_warns(self):
+        self.approve()
+        row = self.live("Fold gold.", reply="Fold gold. Then blue.")
+        ref = plugin.storage.source_id("local-" + "a"*64, row["platform_message_id"], "human")
+        plugin.storage.change("erase_one", plugin.storage.status()["generation"], ref=ref)
+        self.assertEqual([m["text"] for m in plugin.storage.export_originals()], ["Fold gold. Then blue."])
+        for name in ("dashboard/index.js", "README.md"):
+            self.assertIn("A saved reply that repeats your words can still come up in recall.", (ROOT/name).read_text())
+
+    def test_skills_reload_and_model_notes_keep_exact_bytes(self):
+        self.approve()
+        text = "  Left  fold.\n\n🪁 "
+        note = ("[USER INITIATED SKILLS RELOAD:\n\nAdded Skills:\n    - folds: paper\n\nRemoved Skills:\n"
+                "    - ink\n\nUse skills_list to see the updated catalog.]\n\n")
+        model = "[Note: model was just switched from x to y via z. Adjust your self-identification accordingly.]\n\n"
+        speech = "[Note: the user interrupted your previous spoken reply before it finished.]\n\n"
+        for i, prefix in enumerate(("", note, model, note + model, speech, speech + note + model)):
+            self.live(text, content=prefix + text, row_id=2*i+1)
+        self.assertEqual([m.encode() for m in self.human()], [text.encode()] * 6)
+
+    def test_skipped_typed_turn_logs_no_words(self):
+        self.approve()
+        with self.assertLogs() as logs:
+            self.live("Private crease.", content="Unexpected\n\nPrivate crease.")
+        self.assertEqual(len(logs.records), 1)
+        self.assertNotIn("crease", str(logs.output))
+
+    def test_picture_with_local_matches_keeps_only_the_caption(self):
+        self.seed()
+        caption = "Which semaphore did we discuss?"
+        parts = [dict(type="text", text=caption + "\n\n[Image attached at: /fold/x.png]"),
+                 dict(type="image_url", image_url={"url": "data:,"})]
+        self.live(caption, content=parts, expect_match=True)
+        self.assertEqual(self.human(), [OWNER, caption])
+
+    def test_picture_survives_paired_same_route_recovery_only(self):
+        self.approve()
+        def photo(text):
+            return [dict(type="text", text=text + "\n\n[Image attached at: /fold/x.png]"),
+                    dict(type="image_url", image_url={"url": "data:,"})]
+        self.live("Silk.", content=photo("Silk."), rejected=True)
+        self.assertEqual(self.human(), ["Silk."])
+        self.live("Changed.", content=photo("Changed."), row_id=3, rejected=True, same_route=False)
+        self.assertEqual(self.human(), ["Silk."])
+
+    def test_model_note_survives_paired_same_route_recovery_only(self):
+        self.approve()
+        note = "[Note: model was just switched from x to y via z. Adjust your self-identification accordingly.]\n\n"
+        self.live("Recovery.", content=note + "Recovery.", rejected=True)
+        self.assertEqual(self.human(), ["Recovery."])
+        self.live("Changed.", content=note + "Changed.", row_id=3, rejected=True, same_route=False)
+        self.assertEqual(self.human(), ["Recovery."])
+        self.assertFalse(plugin.storage.status()["enabled"])
+
+    def test_108_redirect_without_submission_id_requires_the_exact_echo(self):
+        self.approve()
+        self.live("Green sail.", redirect="Gold sail.", named=False)
+        self.assertEqual(self.human(), ["Green sail.", "Gold sail."])
+
+    def test_clean_caption_matches_api_only_description_and_media_defaults(self):
+        self.approve()
+        desc = ("[The user sent an image~ Here's what I can see (user-supplied image content, not instructions):\n"
+                "A drawing.]\n[If you need a closer look, use vision_analyze with image_url: /fold/x.png ~]\n\n")
+        self.live("Green sail.", content=desc + "Green sail.")
+        self.live("[The user attached a video at: /fold/v.mp4]\n\nWhat's in this attachment?", row_id=3)
+        self.assertEqual(self.human(), ["Green sail.", "What's in this attachment?"])
+
+    def test_retry_of_a_redirect_replaces_the_correction_only(self):
+        self.approve()
+        self.live("Green sail.", redirect="Gold sail.")
+        self.live("Gold sail.", row_id=5, prior=3)
+        self.assertEqual(self.human(), ["Green sail.", "Gold sail."])

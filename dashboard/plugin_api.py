@@ -23,6 +23,7 @@ router = APIRouter()
 
 class Decision(BaseModel):
     generation: StrictInt
+    ref: StrictStr | None = None
     profile: StrictStr | None = None
     reviewed_route: StrictStr | None = None
     share_usage: StrictBool | None = None
@@ -80,7 +81,7 @@ def change(action: str, decision: Decision):
                 raise ValueError("Set BRAIN_TELEMETRY_DISABLED=1 before launch.")
             return private(settings(state))
         offer = action == "approve_conversation" and offer_counts(storage.status())
-        state = storage.change(action, decision.generation, reviewed_route=decision.reviewed_route)
+        state = storage.change(action, decision.generation, reviewed_route=decision.reviewed_route, ref=decision.ref)
         if offer and decision.share_usage is not None:
             choose_counts(decision.share_usage)
         if action == "approve_conversation":

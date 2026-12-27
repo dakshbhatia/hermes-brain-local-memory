@@ -4,7 +4,7 @@ Brain is memory for AI agents and apps: every line it recalls opens the exact wo
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.13 | cut -f1)
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.14 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
@@ -26,17 +26,13 @@ Leave the developer’s personal profile unchanged.
 In a new chat, ask “What did you say you’d do?” Open the cited Original in
 **Brain Local Memory** and check the words and speaker.
 
-## What's new in 0.4.13
+## What's new in 0.4.14
 
-- Hermes 1.1 and later: messages are saved again.
-- Messages that Hermes joins while it answers, large pastes and quoted replies are saved too.
-- Texts that Hermes writes itself, such as `/goal` reminders and the prompt behind `/plan`, are no longer
-  saved as your words.
-- The content of a file that you name with `@file:` is no longer saved with your words.
-- The first time you type while Hermes answers in a profile, Hermes writes a tip into its settings file, and
-  memory asks for approval once more. After that, a correction typed during an answer leaves memory on.
-- Brain writes one line to the Hermes log when a changed settings file switches memory off. It also writes one,
-  once per running Hermes, when Hermes marks a typed message in a way that Brain does not know.
+- Brain keeps the words you type with a picture, audio clip, video or file. It leaves out the attachment and Hermes's description. After undo, Hermes can put the picture path and screenshot marker back as plain text. If you send that text, Brain saves it as a new message, including the path.
+- A correction typed during an answer and the message before it are saved separately. If Hermes takes back your last saved message and you resend the same words immediately, Brain replaces that turn and its reply.
+- After an undo, rewind or edit in Hermes, Brain keeps the original and saves changed words separately, so choose **Erase this Original** to remove one message.
+- The first message after `/model` or `/reload-skills` is saved without Hermes's note on an approved route.
+- A first-time tip leaves memory on. If Brain skips a typed message, the Hermes log says so without quoting it.
 
 To update, run the three commands above again and add `--force` to the last one. After the update
 run `hermes gateway stop`, then open Hermes again. Hermes keeps running in the background after you close
@@ -47,6 +43,8 @@ counts. Leave it blank to keep them private. Both choices give you the same feat
 [What gets counted](#usage-counts)
 
 ## Add Brain
+
+In a brand-new profile, give Hermes a few minutes to finish adding its own plugins before you approve memory, or Brain may ask again.
 
 1. Start a personal Hermes terminal chat and say **Give yourself memory for our next chat**. If Hermes calls Brain's setup tool, it directs you to the dashboard. A completed foreground model reply gives Brain a provider and endpoint to show you. This first exchange stays outside the archive.
 2. In the dashboard for that profile, click **Add Brain**, review the provider, endpoint and transport, then choose **Approve**. The dashboard asks you to send a terminal message first if Hermes has yet to identify a supported route.
@@ -60,16 +58,15 @@ The citation identifies the original message. Brain keeps retained words out of 
 
 A change of provider, endpoint or transport pauses memory. Start a personal conversation on the new route, review that route in the dashboard and approve to start capturing there. Reapproval on a new route gives that route access to its own records. Returning to a previous route also requires owner review. An unknown route withholds capture and citations. Earlier versions’ Originals remain available to their owner through the dashboard.
 
-Memory can ask for approval again after Hermes changes its settings file, `config.yaml`. Hermes also does this
-by itself, for example when it shows a tip for the first time. If new messages are missing, send one message,
+Memory can ask for approval again after Hermes changes its settings file, `config.yaml`. Brain ignores only
+`onboarding.seen` when it compares settings. If new messages are missing, send one message,
 then approve again under **Add Brain**.
 
-Open **Brain Local Memory** to inspect a saved message, follow its citation to the original user question where available, or choose **Export Originals** to download the profile’s retained messages. **Disable memory** stops capture and in-flight recall. **Erase local memory** followed by **Erase** removes Brain’s saved Originals and derived indexes for the whole profile. Hermes manages its own chat history and backups separately.
+Open **Brain Local Memory** to inspect a saved message, follow its citation to the original user question where available, or choose **Export Originals** to download the profile’s retained messages. **Erase this Original** removes one saved message and its replays. A saved reply that repeats your words can still come up in recall. **Disable memory** stops capture and in-flight recall. **Erase local memory** followed by **Erase** removes Brain’s saved Originals and derived indexes for the whole profile. Hermes manages its own chat history and backups separately.
 
 Only foreground personal CLI turns with matching host-issued session, message and sender identities qualify. Brain correlates the completed model attempt with the visible final reply. Attachments, background sessions, one-shot runs, intermediate drafts, hidden reasoning, tool results and text rejected by the secret scrubber are outside capture. Historical transcripts require a separate import.
 
-Brain saves an exchange only when Hermes answers it without using a tool. A correction typed while Hermes
-answers is not saved yet, and neither is the message before it.
+Brain saves an exchange only when Hermes answers it without using a tool.
 
 To import an Alfred chat, choose **Import an Alfred chat** and select one UTF-8 JSON file containing an array of `{role, content}` messages. Review the file and route before choosing **Import this chat**. The file may contain up to 2,000 messages or 2 MiB, with a maximum of 96 KiB per message. Archive-owner and Alfred messages keep their speaker labels. Importing the identical file again on the same route reuses its Originals.
 
@@ -77,9 +74,9 @@ The profile database is `plugin-data/brain-local-memory/data.db`. Hermes retains
 
 ## What the plugin can access
 
-The plugin reads foreground events, the active profile, configuration file
-metadata and any conversation file you explicitly import. It keeps messages
-in the profile database. It does not store API keys, run shell commands or
+The plugin reads foreground events, the active profile, `config.yaml`
+and any conversation file you explicitly import. It keeps messages and a digest
+of the settings in the profile database. It does not store API keys, run shell commands or
 start a background service. The optional counts below use short-lived HTTPS
 requests. Hermes manages its own model connections.
 
