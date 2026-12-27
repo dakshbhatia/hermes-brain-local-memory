@@ -75,9 +75,6 @@ HERMES_HINTS = re.compile(
     r"\n\n\[(?:Image|Audio|Video) attached(?: at)?: [^\n]+\]"
     r"(?:\n\[(?:(?:Image|Audio|Video) attached(?: at)?: |Video frames from )[^\n]+\])*\Z"
 )
-# hermes_cli/gateway_chat_commands.py:86-92,115 restores the durable image
-# text on /undo after resume. session_rules/turns.py:1402-1422 adds the marker.
-HERMES_RESTORED_IMAGE = re.compile(r"\n\n\[Image attached at: /[^\n]+\]\n\[screenshot\]\Z")
 # agent/turn_iteration_prep.py:423 and agent/interrupt_control.py:204.
 CORRECTION = "\n\nUser correction during the turn: "
 ADDITIONAL = "\n\n[Additional user correction]\n"
@@ -129,8 +126,6 @@ def without_media(text, *, media=None):
             break
         kinds.add(kind)
         text = text[match.end():]
-    if not isinstance(media, list):
-        text = HERMES_RESTORED_IMAGE.sub("", text)
     if hints := HERMES_HINTS.search(text):
         # A clean hook caption can itself end in a quoted hint. Only strip the
         # suffix present at the end of the native text parts.
