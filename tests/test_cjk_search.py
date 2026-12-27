@@ -63,6 +63,21 @@ class UnspacedSearch(unittest.TestCase):
                 self.save(stray, query + "stray")
                 self.assertIn(ref, self.refs(query))
 
+    def test_a_shared_subject_outweighs_the_tail_of_an_older_sentence(self):
+        for old, new, question in (
+            ("物置の鍵は青い箱に入っています。", "物置の鍵は赤い缶に移しました。", "物置の鍵はどこにありますか？"),
+            ("自転車は駅前の駐輪場に置いてあります。", "自転車は家の裏庭に移しました。", "自転車はどこに置いてありますか？"),
+            ("จักรยานจอดอยู่หน้าสถานี", "จักรยานย้ายไปไว้หลังบ้านแล้ว", "จักรยานอยู่ที่ไหน"),
+        ):
+            with self.subTest(question=question):
+                for i in range(4):
+                    self.save(old, question + str(i))
+                    if i == 0:
+                        current = self.save(new, question + "single")
+                        self.assertIn(current, self.refs(question))
+                current = self.save(new, question + "last")
+                self.assertEqual(self.refs(question)[0], current)
+
     def test_number_distinguishes_two_similarly_named_trains(self):
         ref = self.save("列車Qubex51の出発時刻は9時。", "first")
         self.save("列車Qubex52の出発時刻は7時。", "second")
