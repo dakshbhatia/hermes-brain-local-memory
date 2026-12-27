@@ -54,6 +54,8 @@ In a brand-new profile, give Hermes a few minutes to finish adding its own plugi
 
 The citation identifies the original message. Brain keeps retained words out of model inputs and the host’s replayable reply history. On a matched promise lookup the final reply points to the Original. Hermes can stream its own draft before it displays that final reply. For other topics Brain can list up to three related Originals below the ordinary answer.
 
+Questions in Chinese, Japanese or Thai can find matching Originals without spaces between words, even if you include names in Latin letters or numbers. Brain may miss a match if you use a different word for the same thing.
+
 ## Route changes and owner controls
 
 A change of provider, endpoint or transport pauses memory. Start a personal conversation on the new route, review that route in the dashboard and approve to start capturing there. Reapproval on a new route gives that route access to its own records. Returning to a previous route also requires owner review. An unknown route withholds capture and citations. Earlier versions’ Originals remain available to their owner through the dashboard.

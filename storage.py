@@ -3,10 +3,12 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
 import time
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -449,15 +451,38 @@ QUERY_SCAFFOLD = frozenset(
 )
 
 
-def words(text):
+# As in brain_local._topics, keep kana and Thai vowel signs in the same run.
+_HAN = r"\u3005\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+UNSPACED = re.compile(rf"[{_HAN}\u3041-\u309f\u30a1-\u30fa\u30fc-\u30ff"
+                      r"\u31f0-\u31ff\uff66-\uff9f\u0e01-\u0e3a\u0e40-\u0e4e]+")
+
+
+def by_whole_words(question):
+    """Whether to check words in the Originals themselves, including names adjoining an unspaced run."""
+    return not question.isascii() and UNSPACED.search(question) is not None
+
+
+def letter_pieces(text):
+    pairs = (run[i:i + 2] for run in UNSPACED.findall(text) for i in range(max(1, len(run) - 1)))
+    return list(dict.fromkeys([*pairs, *re.findall(f"[{_HAN}]", text)]))[:96]
+
+
+def topic_words(text, *, whole=False):
+    if whole:
+        # A boundary between scripts can separate a name or number even without a space.
+        text = UNSPACED.sub(" ", text)
     tokens = re.findall(r"[^\W_]+", text.casefold())
     return list(
         dict.fromkeys(
             w
             for w in tokens
-            if (len(w) > 2 or any(c.isdigit() for c in w)) and w not in STOP and w not in QUERY_SCAFFOLD
+            if (whole or len(w) > 2 or any(c.isdigit() for c in w)) and w not in STOP and w not in QUERY_SCAFFOLD
         )
     )[:24]
+
+
+def words(text):
+    return topic_words(text, whole=False)
 
 
 def passage(original, offset=None):
@@ -922,64 +947,226 @@ def excerpt_matches(db, text, expression, phrases):
     return start + first, matched, fragment.rindex("\x02") - first
 
 
+_ELIGIBLE = """e.replay_of IS NULL AND (e.speaker='human' OR ?) AND (? IS NULL OR e.speaker=?)
+               AND (NOT ? OR e.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=e.id))
+               AND (e.speaker IN ('human','assistant') OR EXISTS (
+                   SELECT 1 FROM alfred_sources ar JOIN alfred_grants g USING(file_sha)
+                   JOIN consent c ON c.id=1 AND c.enabled=1 AND c.assistant_since IS NOT NULL
+                      AND g.generation=c.generation
+                   WHERE ar.id=e.id))"""
+_LINK = "e.owner_source=a.id AND e.session_id=a.session_id AND a.speaker='human'"
+_OPENING = re.compile(r"([^\s,，、!！。.?？]+)([\s,，、!！。.?？]+|$)")
+_TRAILING = "。.?!？！"
+# Keep a code joined to its label, or a Latin name and its number. After a
+# space in an unspaced script, a number can instead be a changed date or price.
+_NUMBERED = re.compile(r"(?<!\w)([^\W\d_]+)(?:(?<=[a-z])\s+)?(\d+)")
+
+
+def _opening(request):
+    """A detached opening can be a greeting. Preserve short label/value queries and IDs."""
+    first = _OPENING.match(request.lstrip())
+    if not first:
+        return None
+    word, separator = first.groups()
+    rest = first.string[first.end():]
+    if not rest or (separator.isspace() and len(rest.rstrip(_TRAILING)) <= len(word)):
+        return None
+    if not (UNSPACED.fullmatch(word) or word.isalpha() and word.islower()):
+        return None
+    return word, rest, set(letter_pieces(rest) + topic_words(rest, whole=True))
+
+
+def _letter_candidates(db, request, session, scope, others):
+    """Weigh neighbouring letters and whole words by their frequency in visible Originals."""
+    pieces = letter_pieces(request)
+    indexed = {word: {rowid for rowid, in db.execute(
+        "SELECT rowid FROM memory_search WHERE memory_search MATCH ?", (f'"{word}"',))}
+        for word in others}
+    query = f"""SELECT e.rowid,e.text,e.captured_at FROM model_memories e
+                WHERE e.session_id<>? AND {_ELIGIBLE}"""
+    args = (session, *scope)
+    if scope[1] == "assistant":
+        # The speaker constraint applies to the answer, not its owner question.
+        query += f""" UNION SELECT a.rowid,a.text,a.captured_at FROM model_memories e
+                      JOIN model_memories a ON {_LINK}
+                      WHERE a.session_id<>? AND a.replay_of IS NULL AND {_ELIGIBLE}"""
+        args *= 2
+
+    opening = _opening(request)
+    records = set(_NUMBERED.findall(request.casefold()))
+    labels = {label for label, _ in records}
+    run = UNSPACED.match(request)
+    skip = request.strip().rstrip(_TRAILING)
+    bare = len(skip) > 1 and UNSPACED.fullmatch(skip) and not request.rstrip().endswith(("?", "？"))
+    matches, copies, count, visible = [], [], Counter(), 0
+    for rowid, text, captured in db.execute(query, args):
+        visible += 1
+        found = [piece for piece in pieces if piece in text]
+        named = []
+        if others:
+            folded = text.casefold()
+            spaced = TOPIC_TOKEN.findall(UNSPACED.sub(" ", folded)) if any(w in folded for w in others) else ()
+            named = [w for w in others if rowid in indexed[w] or w in spaced]
+        if not named and (not found or (len(found) == 1 and len(found[0]) == 1 and len(pieces) > 1)):
+            continue  # A lone shared character is not a subject.
+        if bare and (lead := _OPENING.match(text.lstrip())) and lead[1] == skip:
+            # The whole input may be an isolated greeting. Preserve a
+            # label followed by a number, even across a comma.
+            tail = lead.string[lead.end():]
+            if tail and not tail[0].isnumeric() and (lead[2].strip() or len(tail) > len(skip)):
+                continue
+        if records:
+            # A different number on the same label names a rival record.
+            keys = _NUMBERED.findall(text.casefold())
+            if records.isdisjoint(keys) and any(label in labels for label, _ in keys):
+                continue
+        if opening:
+            word, rest, subject = opening
+            if subject.isdisjoint(named) and not any(len(p) > 1 and p in subject for p in found):
+                lead = next((m for m in _OPENING.finditer(text) if m[1] == word), None)
+                if (lead and not text.startswith(rest[0], lead.end())
+                        and not text[lead.end():lead.end() + 1].isdigit()):
+                    continue
+        if not named and run and text.startswith(request[0]):
+            other = UNSPACED.match(text)[0]
+            prefix = os.path.commonprefix((run[0], other))
+            # Without a separator, require two substantial, otherwise unrelated
+            # continuations. Short questions often begin with a two-letter noun.
+            if min(len(run[0]), len(other)) - len(prefix) >= max(5, len(prefix)) and all(p in prefix for p in found):
+                continue
+        found.extend(named)
+        if BRAIN_CREDENTIAL.search(text) or ACTIVE_DISPLAY.search(text):
+            continue
+        if text.strip().rstrip(_TRAILING) == skip:
+            # An exact copy cannot answer the request or make its topic appear
+            # more common. It can still point to a reply in the same turn.
+            copies.append((captured, rowid, found))
+            continue
+        count.update(found)
+        matches.append((rowid, found, len(named), captured))
+
+    population = max(visible - len(copies), 16)
+    rarity = {part: math.log1p((population - n + 0.5) / (n + 0.5)) for part, n in count.items()}
+    # Require a piece at least half as rare as the rarest match (brain_local._hermes).
+    # For the same evidence prefer the latest value, even in a much longer Original.
+    bar = (population + 1) * (min(count.values(), default=0) + 0.5)
+    weighted = []
+    for rowid, found, named, captured in matches:
+        if not named and (min(count[p] for p in found) + 0.5) ** 2 > bar:
+            continue
+        weighted.append((named, sum(rarity[p] for p in found), captured, rowid, found))
+    # A partial match shouldn't fill a spare place with an unrelated Original.
+    # Keep room for the latest strong match when older values repeat.
+    cutoff = max((score for _, score, _, _, _ in weighted), default=0) / 3
+    kept = [row for row in weighted if row[0] or row[1] >= cutoff]
+    newest = max(((named, at, rowid) for named, _, at, rowid, _ in kept), default=None)
+    ranked = [((named, (named, at, rowid) == newest, score), at, rowid, found)
+              for named, score, at, rowid, found in kept]
+    result = {rowid: (score, found) for score, _, rowid, found in sorted(ranked, reverse=True)[:48]}
+    for _, rowid, found in sorted(copies, reverse=True)[:3]:
+        result[rowid] = (None, found)
+    return result
+
+
+def _letter_offset(text, found, indexed, request):
+    """Locate the densest match in the Original, keeping character offsets for passage()."""
+    if len(text.encode()) <= 1152:
+        return 0
+    question = request.casefold()
+    positions = {indexed[0]} if indexed else set()
+    for part in found:
+        if by_whole_words(part):
+            positions.update((text.find(part), text.rfind(part)))
+    if not indexed and any(not by_whole_words(part) for part in found):
+        spaced = UNSPACED.sub(lambda m: " " * len(m[0]), text)
+        positions.update(m.start() for m in TOPIC_TOKEN.finditer(spaced) if m[0].casefold() in found)
+
+    def coverage(position):
+        window = text[max(0, position - 64):position + 64].casefold()
+        return sum(part in window for part in found), question not in window, position
+
+    return max(positions, key=coverage, default=0)
+
+
 def relevant_sources(db, session, terms, speaker, replies, promise_only, wants_question, request):
-    if not terms:
-        return []
-    expression = " OR ".join('"' + term + '"' for term in terms)
-    excerpt_query, phrases = snippet_query(db, terms)
-    if not excerpt_query:
-        return []
-    needed = max(min(2, len(phrases)), (len(phrases) + 1) // 2)
+    scope = (int(replies), speaker, speaker, int(promise_only))
+    letters = by_whole_words(request)
+    if letters:
+        others = topic_words(request, whole=True)
+        if promise_only:
+            others = [word for word in others if word not in PROMISE_WORDS]
+        candidates = _letter_candidates(db, request, session, scope, others)
+        if not candidates:
+            return []
+        if others:
+            excerpt_query, phrases = snippet_query(db, others)
+        source = "model_memories a CROSS JOIN"
+        match = "a.rowid IN (" + ",".join("?" for _ in candidates) + ")"
+        args = tuple(candidates)
+        order = ""
+    else:
+        if not terms:
+            return []
+        expression = " OR ".join('"' + term + '"' for term in terms)
+        excerpt_query, phrases = snippet_query(db, terms)
+        if not excerpt_query:
+            return []
+        needed = max(min(2, len(phrases)), (len(phrases) + 1) // 2)
+        source = "memory_search JOIN model_memories a ON a.rowid=memory_search.rowid JOIN"
+        match, args = "memory_search MATCH ?", (expression,)
+        order = "ORDER BY rank,e.captured_at DESC,e.id LIMIT 48"
     best = {}
     for linked in (False, True) if speaker != "human" and replies else (False,):
         # There must be a source-proven reply to this very owner message. Adjoining rows,
         # repeated timestamps and text similarity are never used to infer a relationship.
-        relation = (
-            "e.owner_source=a.id AND e.session_id=a.session_id AND a.speaker='human'"
-            if linked
-            else "e.rowid=a.rowid"
-        )
-        query = f"""SELECT e.id,e.text,e.speaker,e.captured_at,a.id,a.text,rank
-                    FROM memory_search JOIN model_memories a ON a.rowid=memory_search.rowid
-                    JOIN model_memories e ON {relation}
-                    WHERE memory_search MATCH ? AND a.session_id<>? AND a.replay_of IS NULL
-                    AND e.replay_of IS NULL AND (e.speaker='human' OR ?) AND (? IS NULL OR e.speaker=?)
-                    AND (NOT ? OR e.commitment=1 OR EXISTS (SELECT 1 FROM promise_witness w WHERE w.reply_id=e.id))
-                    AND (e.speaker IN ('human','assistant') OR EXISTS (
-                        SELECT 1 FROM alfred_sources ar JOIN alfred_grants g USING(file_sha)
-                        JOIN consent c ON c.id=1 AND c.enabled=1 AND c.assistant_since IS NOT NULL
-                           AND g.generation=c.generation
-                        WHERE ar.id=e.id))
-                    ORDER BY rank,e.captured_at DESC,e.id LIMIT 48"""
-        for ref, original, role, captured, anchor_id, anchor, bm25 in db.execute(
-            query, (expression, session, int(replies), speaker, speaker, int(promise_only))
+        relation = _LINK if linked else "e.rowid=a.rowid"
+        query = f"""SELECT e.id,e.text,e.speaker,e.captured_at,a.id,a.text,{"a.rowid" if letters else "rank"}
+                    FROM {source} model_memories e ON {relation}
+                    WHERE {match} AND a.session_id<>? AND a.replay_of IS NULL AND {_ELIGIBLE}
+                    {order}"""
+        for ref, original, role, captured, anchor_id, anchor, weight in db.execute(
+            query, (*args, session, *scope)
         ):
             if linked and ACKNOWLEDGMENT.fullmatch(original.strip()):
                 continue
-            if linked and speaker is None and not anchor.rstrip().endswith("?"):
+            if linked and speaker is None and not anchor.rstrip().endswith(("?", "？") if letters else "?"):
                 continue
             if any(BRAIN_CREDENTIAL.search(t) or ACTIVE_DISPLAY.search(t) for t in (anchor, original)):
                 continue
-            evidence = excerpt_matches(db, anchor, excerpt_query, phrases)
-            if not evidence:
-                continue
-            offset, matched, width = evidence
-            coverage = len(set(matched))
-            if not coverage or (linked and (coverage < needed or (speaker is None and coverage < 2))):
-                continue
+            if letters:
+                score, found = candidates[weight]
+                if linked and speaker is None and len(found) < 2:
+                    continue
+                if score is None:
+                    if not linked:
+                        continue
+                    score = (0, True, len(found))
+                indexed = None
+                if score[0] and len(anchor.encode()) > 1152:
+                    indexed = excerpt_matches(db, anchor, excerpt_query, phrases)
+                offset = _letter_offset(anchor, found, indexed, request)
+                supports = original.rstrip().endswith(("?", "？")) == wants_question
+                rank = (supports, score, -int(linked), captured, weight, ref)
+            else:
+                evidence = excerpt_matches(db, anchor, excerpt_query, phrases)
+                if not evidence:
+                    continue
+                offset, matched, width = evidence
+                coverage = len(set(matched))
+                if not coverage or (linked and (coverage < needed or (speaker is None and coverage < 2))):
+                    continue
+                # Phrase IDs are their distinct positions in the original query.
+                pairs = len({a for a, b in zip(matched, matched[1:]) if b == a + 1})
+                supports = original.rstrip().endswith("?") == wants_question
+                rank = (coverage, supports, -int(linked), pairs, -weight, -width, captured, ref)
             section = None
             if len(original.encode()) > 1152:
                 section = field_section(original, request, terms)
                 if linked and not section:
                     continue  # The question alone cannot locate a particular answer inside a long reply.
-                if not linked and section and not section[0] <= offset < section[1]:
+                if not linked and section and (not section[0] <= offset < section[1]
+                                               or letters and len(original[section[0]:offset].encode()) >= 1152):
                     section = None
-            # Phrase IDs are their distinct positions in the original query.
-            pairs = len({a for a, b in zip(matched, matched[1:]) if b == a + 1})
-            supports = original.rstrip().endswith("?") == wants_question
-            # With equal coverage and the right sentence kind, use evidence that matches in
-            # its own words before a reply whose only lexical support comes from its parent.
-            rank = (coverage, supports, -int(linked), pairs, -bm25, -width, captured, ref)
             if ref not in best or best[ref][0] < rank:
                 parent = (anchor_id, anchor, offset) if linked and speaker is None else None
                 begin, end = section or (0 if linked else offset, None)
