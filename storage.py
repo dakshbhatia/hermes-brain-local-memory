@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -75,9 +76,16 @@ def _config_stamp():
 
 def _retire_changed_observation(db):
     stamp = _config_stamp()
+    (enabled,) = db.execute("SELECT enabled FROM consent WHERE id=1").fetchone()
     changed = db.execute("""UPDATE consent SET observed_route=NULL,observed_config=NULL,enabled=0,
                        assistant_since=NULL,generation=generation+1 WHERE id=1 AND observed_route IS NOT NULL
                        AND (? IS NULL OR observed_config IS NOT ?)""", (stamp, stamp)).rowcount
+    if changed and enabled:
+        # Nothing in the chat shows that memory went off. This change happens once, so the line does too.
+        logging.getLogger(__name__).warning(
+            "Brain stopped saving in this profile: Hermes changed its settings file. "
+            "Approve memory again in the Hermes dashboard."
+        )
     return stamp, changed
 
 

@@ -227,6 +227,29 @@ class RouteStorage(unittest.TestCase):
         self.assertIsNone(store.status()["observed_route"])
 
 
+    def test_a_changed_settings_file_says_once_that_saving_stopped(self):
+        line = ("Brain stopped saving in this profile: Hermes changed its settings file. "
+                "Approve memory again in the Hermes dashboard.")
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        config.write_text("fictional: old")
+        store.observe_route(A)
+        with self.assertNoLogs():  # Seen but never approved: memory was not on.
+            config.write_text("fictional: newer")
+            self.assertIsNone(store.status()["observed_route"])
+        for text in ("fictional: a tip", None):
+            self.approve(A)
+            with self.assertLogs() as logs:
+                config.write_text(text) if text else config.unlink()
+                for _ in range(3):
+                    self.assertFalse(store.status()["enabled"])
+                    store.observe_route(A)
+            self.assertEqual([(r.levelname, r.getMessage()) for r in logs.records], [("WARNING", line)])
+        generation = self.approve(A)
+        with self.assertNoLogs():  # The owner's own switch and another provider are not a changed file.
+            store.change("disable", generation)
+            self.approve(A)
+            store.observe_route(B)
+
     def test_concurrent_reviews_consume_one_generation(self):
         generation = store.observe_route(A)["generation"]
         def review():

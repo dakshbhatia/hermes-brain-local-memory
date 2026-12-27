@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,7 @@ SPEC = importlib.util.spec_from_file_location("brain_route_hooks", ROOT / "__ini
 plugin = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
+FOREGROUND = plugin.foreground_message
 
 A = "http://127.0.0.1:8745/v1"
 B = "http://127.0.0.1:8746/v1"
@@ -267,6 +269,81 @@ class DispatchConsent(unittest.TestCase):
         self.assertFalse(plugin.storage.status()["enabled"])
         self.assertIsNone(plugin.storage.status()["observed_route"])
         self.assertEqual(plugin.storage.status()["count"], 0)
+
+    def test_correction_during_an_answer_keeps_consent_only_for_the_same_recipient(self):
+        for second, kept in ((dict(), True), (dict(url=B), False), (dict(mode="anthropic_messages"), False),
+                             (dict(url="https://user@provider.example/v1"), False)):
+            with self.subTest(second=second):
+                grant = self.approve()
+                turn = self.prompt(OWNER)
+                self.hooks["pre_api_request"](**self.event(turn), retry_count=0)
+                # The typed correction stops that request without any event and sends the next one.
+                self.dispatch(turn, PLEDGE, ordinal=2, attempt="req2", **second) if "mode" not in second else \
+                    self.hooks["pre_api_request"](**self.event(turn, ordinal=2, attempt="req2", **second), retry_count=0)
+                self.assertIsNone(self.show(turn, PLEDGE))
+                self.finish(turn, PLEDGE)
+                state = plugin.storage.status()
+                self.assertEqual(state["enabled"], kept)
+                self.assertEqual(state["count"], 0)
+                if kept:
+                    self.assertEqual(state, grant)
+                    later = self.prompt(OWNER)
+                    self.dispatch(later, PLEDGE)
+                    self.finish(later, PLEDGE)
+                    self.assertEqual(plugin.storage.status()["count"], 2)
+                else:
+                    self.assertIsNone(state["observed_route"])
+                plugin.storage.change("erase", plugin.storage.status()["generation"])
+
+    def test_after_a_correction_a_later_fallback_still_pauses(self):
+        self.approve()
+        turn = self.prompt(OWNER)
+        self.hooks["pre_api_request"](**self.event(turn), retry_count=0)
+        self.hooks["pre_api_request"](**self.event(turn, ordinal=2, attempt="req2"), retry_count=0)
+        self.assertTrue(plugin.storage.status()["enabled"])
+        self.dispatch(turn, "Fallback.", url=B, ordinal=3, attempt="req3")
+        self.assertFalse(plugin.storage.status()["enabled"])
+        self.assertIsNone(plugin.storage.status()["observed_route"])
+
+    def test_first_message_after_a_change_of_model_needs_approval_only_at_another_provider(self):
+        owner = f"uid:{os.getuid()}"
+        note = ("[Note: model was just switched from kite-large to kite-small via Kites. "
+                "Adjust your self-identification accordingly.]\n\n")
+
+        def first_message(url):
+            sid = "local-" + uuid4().hex * 2
+            session = SimpleNamespace(source="cli", user_id=owner, parent_session_id=None,
+                                      origin=dict(platform="local", chat_type="dm", user_id=owner, chat_id=sid))
+            row = {"role": "user", "content": note + OWNER, "platform_message_id": uuid4().hex, "timestamp": time.time(),
+                   "display_metadata": {"submission_id": uuid4().hex,
+                                        "gateway_input_owner": "735a7251-500e-54f6-b581-0ee03013f48f"}}
+            turn = {"session_id": sid, "platform": "cli", "turn_id": uuid4().hex, "user_message": OWNER,
+                    "sender_id": owner, "conversation_history": [row]}
+            with patch.object(plugin, "open_persistence_reader",
+                              return_value=nullcontext(SimpleNamespace(sessions={sid: session}))):
+                self.assertIsNone(self.hooks["pre_llm_call"](**turn))
+            self.dispatch(turn, PLEDGE, url=url)
+            shown = self.show(turn, PLEDGE)
+            self.finish(turn, PLEDGE)
+            return shown
+
+        grant = self.approve()
+        self.admitted.side_effect = FOREGROUND
+        first_message(A)
+        self.assertEqual({k: plugin.storage.status()[k] for k in ("enabled", "generation")},
+                         {k: grant[k] for k in ("enabled", "generation")})
+        self.assertEqual({(m["role"], m["text"]) for m in plugin.storage.export_originals()},
+                         {("human", OWNER), ("assistant", PLEDGE)})
+        # The same words at another provider: nothing is saved or shown, and the page asks about that provider.
+        for _ in range(2):
+            self.assertIsNone(first_message(B))
+            state = plugin.storage.status()
+            self.assertFalse(state["enabled"])
+            self.assertEqual(state["count"], 2)
+            self.assertEqual(state["observed_route"], plugin.dispatch_route("custom", B, "chat_completions"))
+        plugin.storage.change("approve_conversation", state["generation"], reviewed_route=state["observed_route"])
+        first_message(B)
+        self.assertEqual(plugin.storage.status()["count"], 4)
 
     def test_only_complete_visible_ordinary_text_is_accepted(self):
         expected = hashlib.sha256(PLEDGE.encode()).digest()
