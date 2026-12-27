@@ -5,8 +5,11 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
+from functools import wraps
+from inspect import signature
 from threading import Lock
 from uuid import UUID
 
@@ -750,10 +753,26 @@ def register(ctx):
         handler=add_memory,
         default_platforms=("cli",),
     )
-    ctx.register_hook("pre_llm_call", before_model)
-    ctx.register_hook("pre_api_request", pre_request)
-    ctx.register_hook("post_api_request", post_request)
-    ctx.register_hook("api_request_error", request_error)
-    ctx.register_hook("transform_llm_output", append_original)
-    ctx.register_hook("post_llm_call", after_model)
-    ctx.register_hook("on_session_end", session_end)
+    def skip_when_busy(hook):
+        @wraps(hook)
+        def call(*args, **kwargs):
+            try:
+                return hook(*args, **kwargs)
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                # A later hook must not finish a turn whose route or grant we could not check.
+                params = signature(hook).bind(*args, **kwargs).arguments
+                key = turn_key(params.get("session_id"), params.get("turn_id"), params.get("platform"))
+                with lock:
+                    pending.pop(key, None)
+                logging.getLogger(__name__).warning("Brain’s database is busy. Memory skipped this turn.")
+        return call
+
+    ctx.register_hook("pre_llm_call", skip_when_busy(before_model))
+    ctx.register_hook("pre_api_request", skip_when_busy(pre_request))
+    ctx.register_hook("post_api_request", skip_when_busy(post_request))
+    ctx.register_hook("api_request_error", skip_when_busy(request_error))
+    ctx.register_hook("transform_llm_output", skip_when_busy(append_original))
+    ctx.register_hook("post_llm_call", skip_when_busy(after_model))
+    ctx.register_hook("on_session_end", skip_when_busy(session_end))

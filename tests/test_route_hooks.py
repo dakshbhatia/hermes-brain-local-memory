@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import importlib.util
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -311,6 +312,28 @@ class DispatchConsent(unittest.TestCase):
         peer = plugin.storage.observe_route(peer_route)
         self.finish(turn, PLEDGE)
         self.assertEqual(plugin.storage.status(), peer)
+
+    def test_a_busy_plugin_database_skips_memory_without_interrupting_chat(self):
+        grant = self.approve()
+        locked = sqlite3.OperationalError("database is locked")
+        locked.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        with self.assertLogs(plugin.__name__, level="WARNING") as log:
+            with patch.object(plugin.storage, "private_db", side_effect=locked):
+                turn = self.prompt(OWNER)
+                self.dispatch(turn, PLEDGE)
+                self.assertIsNone(self.show(turn, PLEDGE))
+                self.finish(turn, PLEDGE)
+        self.assertTrue(any("busy" in line for line in log.output))
+        self.assertFalse(any(OWNER in line or PLEDGE in line for line in log.output))
+        self.assertEqual(plugin.storage.status(), grant)
+        self.assertEqual(plugin.storage.status()["count"], 0)
+
+    def test_a_storage_error_other_than_a_busy_lock_stays_visible(self):
+        broken = sqlite3.OperationalError("unexpected column")
+        broken.sqlite_errorcode = sqlite3.SQLITE_ERROR
+        with patch.object(plugin.storage, "private_db", side_effect=broken):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.prompt(OWNER)
 
     def test_known_route_lengths_errors_and_tool_summary_preserve_grant_but_never_capture(self):
         grant = self.approve()
