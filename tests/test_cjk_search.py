@@ -78,6 +78,19 @@ class UnspacedSearch(unittest.TestCase):
                 current = self.save(new, question + "last")
                 self.assertEqual(self.refs(question)[0], current)
 
+    def test_changed_word_after_the_subject_and_text_before_it(self):
+        for old, new, question in (
+            ("物置の鍵は青い箱に入っています。", "物置の鍵を赤い缶に移しました。", "物置の鍵はどこにありますか？"),
+            ("自転車は駅前の駐輪場に置いてあります。", "自転車を家の裏庭に移しました。", "自転車はどこに置いてありますか？"),
+            ("蓝鲸船票的领取地点在东门。", "蓝鲸船票改到西门领取了。", "蓝鲸船票的领取地点在哪里？"),
+            ("จักรยานจอดอยู่หน้าสถานี", "ตอนนี้จักรยานย้ายไปไว้หลังบ้านแล้ว", "จักรยานอยู่ที่ไหน"),
+        ):
+            with self.subTest(question=question):
+                for i in range(5):
+                    self.save(old, question + str(i))
+                current = self.save(new, question + "new")
+                self.assertEqual(self.refs(question)[0], current)
+
     def test_number_distinguishes_two_similarly_named_trains(self):
         ref = self.save("列車Qubex51の出発時刻は9時。", "first")
         self.save("列車Qubex52の出発時刻は7時。", "second")
