@@ -3,8 +3,13 @@
 Brain is memory for AI agents and apps: every line it recalls opens the exact words it came from.
 
 ```sh
-hermes plugins install brain-local-memory --enable
+repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
+revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.13 | cut -f1)
+test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
+
+This installs the tagged release from Git, for stock Hermes Agent 0.23.6 or later on macOS or Linux. Hermes's own catalog
+(`hermes plugins install brain-local-memory`) still has 0.4.11, which saves nothing on Hermes 1.1 and later.
 
 Give personal Hermes CLI chats memory across sessions without a Brain account
 or API key. After approval, the plugin saves new messages and final replies in
@@ -28,22 +33,13 @@ In a new chat, ask “What did you say you’d do?” Open the cited Original in
 - Texts that Hermes writes itself, such as `/goal` reminders and the prompt behind `/plan`, are no longer
   saved as your words.
 - The content of a file that you name with `@file:` is no longer saved with your words.
-- A correction typed while Hermes answers no longer switches memory off.
+- A correction typed while Hermes answers no longer switches memory off. **Route changes** below names the one
+  exception.
 - When Brain cannot recognize a typed message, it writes one line to the Hermes log.
 
-To update, run the commands under **Install from Git** again and add `--force` to the last one. After the update
+To update, run the three commands above again and add `--force` to the last one. After the update
 run `hermes gateway stop`, then open Hermes again. Hermes keeps running in the background after you close
 the window, so this makes sure that it uses the new version.
-
-## Install from Git
-
-The catalog command above is the shortest route. Both need stock Hermes Agent 0.23.6 or later on macOS or Linux. To install the tagged release from Git instead:
-
-```sh
-repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
-revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.13 | cut -f1)
-test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
-```
 
 **Sharing starts off.** In **Add Brain**, check the optional usage box to share
 counts. Leave it blank to keep them private. Both choices give you the same features.
