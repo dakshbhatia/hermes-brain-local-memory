@@ -50,6 +50,19 @@ class UnspacedSearch(unittest.TestCase):
                 ref = self.save(fact, key=question)
                 self.assertIn(ref, self.refs(question))
 
+    def test_a_rare_word_cannot_remove_the_repeated_subject(self):
+        for first, latest, stray, query in (
+            ("胡桃木桌 放在东厅。", "胡桃木桌 放在西厅。", "花店明早营业。", "明早 胡桃木桌 放在哪里？"),
+            ("胡桃の机 東館に置く。", "胡桃の机 西館に置く。", "花屋は明日休み。", "明日の配達で 胡桃の机 を置くのはどこ？"),
+            ("โต๊ะไม้ อยู่ตะวันออก", "โต๊ะไม้ อยู่ตะวันตก", "ร้านดอกไม้ปิดพรุ่งนี้", "พรุ่งนี้ โต๊ะไม้ อยู่ไหน"),
+        ):
+            with self.subTest(question=query):
+                for i in range(5):
+                    self.save(first, query + str(i))
+                ref = self.save(latest, query + "latest")
+                self.save(stray, query + "stray")
+                self.assertIn(ref, self.refs(query))
+
     def test_number_distinguishes_two_similarly_named_trains(self):
         ref = self.save("列車Qubex51の出発時刻は9時。", "first")
         self.save("列車Qubex52の出発時刻は7時。", "second")
