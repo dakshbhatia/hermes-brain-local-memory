@@ -1036,17 +1036,23 @@ def _letter_candidates(db, request, session, scope, others):
             # more common. It can still point to a reply in the same turn.
             copies.append((captured, rowid, found))
             continue
-        if not named and run and text.startswith(request[0]):
-            other = UNSPACED.match(text)[0]
-            prefix = os.path.commonprefix((run[0], other))
-            # Two adjacent pairs can identify a shared subject. A bare opening
-            # alone is still insufficient when the continuations are unrelated.
-            if len(prefix) >= 3:
-                starts[rowid] = prefix
-            if min(len(run[0]), len(other)) - len(prefix) >= max(5, len(prefix)) and all(p in prefix for p in found):
-                if rowid in starts:
+        if not named and run and len(run[0]) >= 2 and run[0][:2] in text:
+            # The same subject can follow a time or other introductory words.
+            # Count the consecutive start of the question, up to the query limit.
+            subject = run[0][:96]
+            lo, hi = 2, len(subject)
+            while lo < hi:
+                n = (lo + hi + 1) // 2
+                if subject[:n] in text:
+                    lo = n
+                else:
+                    hi = n - 1
+            starts[rowid] = lo
+            if text.startswith(subject[:lo]):
+                other = UNSPACED.match(text)[0]
+                if min(len(run[0]), len(other)) - lo >= max(5, lo) and all(p in subject[:lo] for p in found):
                     deferred.append((captured, rowid, found))
-                continue
+                    continue
         count.update(found)
         matches.append((rowid, found, len(named), captured))
 
@@ -1066,14 +1072,16 @@ def _letter_candidates(db, request, session, scope, others):
     ranked = [((named, coverage, score), at, rowid, found)
               for named, coverage, score, at, rowid, found in weighted
               if named or coverage >= 2 or score >= cutoff]
-    # An independently admitted answer can establish the opening shared
-    # with a correction. Score those answers alike so that repeating the
-    # question's ending cannot outrank the date of the correction.
+    # A correction can change the particle after the subject. Let a shorter
+    # run share the best score of an admitted longer run, then use date order.
+    # A single pair can corroborate the same pair but not a longer subject.
     shared = {}
     for score, _, rowid, _ in ranked:
         if rowid in starts:
-            key = starts[rowid]
-            shared[key] = max(shared.get(key, ()), score)
+            length = starts[rowid]
+            shared[length] = max(shared.get(length, ()), score)
+    for length in range(max(shared, default=0) - 1, 2, -1):
+        shared[length] = max(shared.get(length, ()), shared[length + 1])
     ranked = [(shared.get(starts.get(rowid), score), at, rowid, found)
               for score, at, rowid, found in ranked]
     ranked.extend((shared[starts[rowid]], at, rowid, found)
