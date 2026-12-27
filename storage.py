@@ -228,6 +228,8 @@ def database():
             if "hermes_row" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
                 db.execute("ALTER TABLE memories ADD COLUMN hermes_row INTEGER")
                 db.execute("CREATE INDEX memories_hermes_row ON memories(session_id,hermes_row)")
+            if "hermes_image" not in {r[1] for r in db.execute("PRAGMA table_info(memories)")}:
+                db.execute("ALTER TABLE memories ADD COLUMN hermes_image INTEGER")
             _, retired = _retire_changed_observation(db)
             if retired:
                 # A stale positive POST must return an error, but that error must never
@@ -342,7 +344,7 @@ def summary(db):
 def _last_matching_prompt(db, session, route, text, *, exclude=None):
     # Compare only the last prompt saved in this chat, even if it lacked a
     # Hermes row number. A later return to older words is a new message.
-    return db.execute("""SELECT id,hermes_row FROM memories
+    return db.execute("""SELECT id,hermes_row,hermes_image FROM memories
         WHERE rowid=(SELECT max(rowid) FROM memories WHERE session_id=? AND speaker='human' AND id IS NOT ?)
         AND capture_route=? AND text=?""", (session, exclude, route, text)).fetchone()
 
@@ -354,6 +356,8 @@ def status(*, session=None, words=None):
             prior = _last_matching_prompt(db, session, state["approved_route"], words)
             if prior:
                 state["prior_ref"] = prior[0]
+                if prior[2]:
+                    state["image_row"] = prior[1]
         return state
 
 
@@ -993,10 +997,10 @@ def remember(session, native_id, timestamp, text, *, route=None, expected_genera
 
 
 def remember_turn(session, native_id, timestamp, text, *, offered=None, route=None, expected_generation=None,
-                  hermes_row=None, rewound=None, prior_ref=None):
+                  hermes_row=None, rewound=None, prior_ref=None, image=False):
     return _turn(session, native_id, timestamp, text, offered=offered, route=route,
                  expected_generation=expected_generation, capture=True, hermes_row=hermes_row, rewound=rewound,
-                 prior_ref=prior_ref)
+                 prior_ref=prior_ref, image=image)
 
 
 def source_refs(session, native_id, timestamp, text, *, route=None, expected_generation=None):
@@ -1008,7 +1012,7 @@ def source_refs(session, native_id, timestamp, text, *, route=None, expected_gen
 
 
 def _turn(session, native_id, timestamp, text, *, offered, route, expected_generation, capture,
-          hermes_row=None, rewound=None, prior_ref=None):
+          hermes_row=None, rewound=None, prior_ref=None, image=False):
     if BRAIN_CREDENTIAL.search(text):
         return "", None
     key = source_id(session, native_id, "human")
@@ -1122,7 +1126,8 @@ def _turn(session, native_id, timestamp, text, *, offered, route, expected_gener
                 answers = db.execute("SELECT id FROM memories WHERE owner_source=? AND capture_route=?",
                                      (previous[0], route)).fetchall()
                 _erase_originals(db, *(ref for (ref,) in answers), previous[0])
-            db.execute("UPDATE memories SET hermes_row=? WHERE id=? AND hermes_row IS NULL", (hermes_row, key))
+            db.execute("UPDATE memories SET hermes_row=?,hermes_image=? WHERE id=? AND hermes_row IS NULL",
+                       (hermes_row, int(image), key))
     if replaced:
         _truncate_wal()
     if capture and __package__:

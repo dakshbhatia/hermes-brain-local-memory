@@ -74,7 +74,7 @@ HERMES_HINTS = re.compile(
 )
 # hermes_cli/gateway_chat_commands.py:86-92,115 restores the durable image
 # text on /undo after resume. session_rules/turns.py:1402-1422 adds the marker.
-HERMES_RESTORED_IMAGE = re.compile(r"\n\n\[Image attached at: /[^\n]+\]\n\[screenshot\]\Z")
+HERMES_RESTORED_IMAGE = re.compile(r"\n\n\[Image attached at: /[^\n]+\](?:\n\[screenshot\])?\Z")
 # agent/turn_iteration_prep.py:423 and agent/interrupt_control.py:204.
 CORRECTION = "\n\nUser correction during the turn: "
 ADDITIONAL = "\n\n[Additional user correction]\n"
@@ -126,8 +126,6 @@ def without_media(text, *, media=None):
             break
         kinds.add(kind)
         text = text[match.end():]
-    if not isinstance(media, list):
-        text = HERMES_RESTORED_IMAGE.sub("", text)
     if hints := HERMES_HINTS.search(text):
         # A clean hook caption can itself end in a quoted hint. Only strip the
         # suffix present at the end of the native text parts.
@@ -375,6 +373,7 @@ class PendingTurn:
     observation_generation: int
     prior_ref: str | None = None
     hermes_row: int | None = None
+    image: bool = False
     can_replay: bool = False
     retryable: bool = False
     redirected: bytes | None = None
@@ -435,6 +434,16 @@ def register(ctx):
             return str(profile_scope().profile_dir), session_id, turn_id
         return None
 
+    def rewound(session_id, previous):
+        # Retain no file name or media. Read only the visibility of the exact prior row.
+        try:
+            with open_persistence_reader(profile_scope().profile_dir) as reader:
+                old = reader.messages.message_storage_state(previous)
+            return (old is not None and old.session_id == session_id and not old.superseded
+                    and old.visibility.value == "rewound")
+        except Exception:
+            return False
+
     def before_model(session_id="", sender_id="", platform="", parent_session_id=None,
                      turn_id="", user_message=None, conversation_history=None, **_):
         key = turn_key(session_id, turn_id, platform)
@@ -449,7 +458,18 @@ def register(ctx):
         row = conversation_history[-1] if conversation_history else {}
         words = typed_words(user_message, "submission_ids" in (row.get("display_metadata") or {}),
                             media=row.get("content"))
-        state = storage.status(session=session_id, words=words)
+        content = row.get("content")
+        image = isinstance(content, list) and any(isinstance(part, dict) and part.get("type") == "image_url"
+                                                  for part in content)
+        caption = HERMES_RESTORED_IMAGE.sub("", words) if isinstance(content, str) else words
+        state = storage.status(session=session_id, words=caption)
+        if caption != words:
+            # A literal paste can look just like a native photo restored by Hermes.
+            # Require its exact saved caption, actual image part and a confirmed rewind.
+            if state.get("image_row") and rewound(session_id, state["image_row"]):
+                words, image = caption, True
+            else:
+                state = storage.status(session=session_id, words=words)
         authorized = (state["enabled"] and state.get("approved_route") is not None
                       and state.get("approved_route") == state.get("observed_route")
                       and ctx.redact_text(user_message, force=True) == user_message)
@@ -467,6 +487,7 @@ def register(ctx):
                 words if authorized else "",
                 digest(user_message) if authorized else None, state["generation"],
                 prior_ref=state.get("prior_ref") if authorized else None,
+                image=image,
                 can_replay=(isinstance(row.get("content"), list)
                             or without_notes(message_text(row.get("content"))) != message_text(row.get("content"))),
             )
@@ -656,20 +677,15 @@ def register(ctx):
                 missed()
             return
 
-        def rewound(previous):
-            # Hermes rewinds /retry and /undo in place. Check visibility only, never read an old chat.
-            with open_persistence_reader(profile_scope().profile_dir) as reader:
-                old = reader.messages.message_storage_state(previous)
-            return (old is not None and old.session_id == session_id and not old.superseded
-                    and old.visibility.value == "rewound")
-
         root = turn.native_id, turn.timestamp, turn.words, row.get("_row_id", turn.hermes_row)
         for native, stamp, words, row_id in (root, *extra):
             kwargs = {}
             if native == turn.native_id and turn.prior_ref:
                 kwargs["prior_ref"] = turn.prior_ref
             if type(row_id) is int and row_id > 0:
-                kwargs.update(hermes_row=row_id, rewound=rewound)
+                kwargs.update(hermes_row=row_id, rewound=lambda previous: rewound(session_id, previous))
+                if native == turn.native_id and turn.image:
+                    kwargs["image"] = True
             saved = storage.remember_turn(session_id, native, stamp, words,
                 route=turn.route, expected_generation=turn.generation, **kwargs)
             if saved is None:
