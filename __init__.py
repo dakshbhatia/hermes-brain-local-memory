@@ -25,6 +25,8 @@ HERMES_OPENINGS = re.compile("|".join((
     r"\[Continuing toward your standing goal\]",  # /goal: hermes_cli/goals/manager.py:77 (0.23.6: hermes_cli/goals.py:61)
     r"\[Continuing toward your standing goal — a quality gate failed\]",  # /goal: hermes_cli/goals/manager.py:127
     r"\[Checking the blocker on your paused goal\]",  # /goal: hermes_cli/goals/manager.py:117, since 1.0.8
+    # /goal with the text of the message before it: hermes_cli/goals/manager.py:1072 (0.23.6: hermes_cli/goals.py:965)
+    r"\[Goal set\] Continue with the goal you were just given",
     r"\[Continuing toward this kanban task — judge says it is not done yet\]",  # hermes_cli/goals/kanban_loop.py:15
     r"\[The work looks complete, but the task is still open\]",  # hermes_cli/goals/kanban_loop.py:28
     r"\[/loop wakeup #",  # /loop: hermes_cli/loops.py:49
@@ -41,6 +43,14 @@ HERMES_OPENINGS = re.compile("|".join((
 # Under the typed words Hermes writes the content of a file named with @file: and its own warnings, each below
 # one of these whole lines: agent/context_references.py:359 and 362.
 HERMES_ATTACHED = re.compile(r"(?:\A|\n\n)--- (?:Context Warnings|Attached Context) ---\n")
+# When the typed text begins with the path of a file, Hermes writes this line in front of the other words. The path
+# is always a full one: hermes_cli/cli_tui_runtime_mixin.py:163.
+HERMES_FILE = re.compile(r"\A\[User attached file: /[^\n]*\](?:\n|\Z)")
+# After /model Hermes writes this line and an empty line in front of the next message, only in the chat history:
+# hermes_cli/cli_model_switch_mixin.py:178 and hermes_cli/cli_chat_turn_mixin.py:553.
+HERMES_MODEL_NOTE = re.compile(
+    r"\[Note: model was just switched from [^\n]*\. Adjust your self-identification accordingly\.\]\n\n"
+)
 # Hermes adds these to a typed message; none of them changes what the person wrote.
 KNOWN_MARKS = {"presentation", "submission_ids", "title_preview", "reply_to", "reply_expected"}
 # Reloaded copies of this plugin share one warning per process.
@@ -48,7 +58,15 @@ _METADATA_WARNING = vars(logging.getLogger("brain.hermes")).setdefault("_local_m
 
 
 def typed_words(text):
-    return HERMES_ATTACHED.split(text, maxsplit=1)[0]
+    return HERMES_FILE.sub("", HERMES_ATTACHED.split(text, maxsplit=1)[0])
+
+
+def same_message(content, typed):
+    """Whether this row of the chat history holds exactly the typed message, or it behind the note about /model."""
+    if content == typed:
+        return True
+    note = HERMES_MODEL_NOTE.match(content) if isinstance(content, str) else None
+    return note is not None and content[note.end():] == typed
 
 
 def known_form(row, data):
@@ -99,7 +117,7 @@ def foreground_message(session_id, sender_id, platform, parent_session_id, user_
     except UnicodeEncodeError:
         return None
     row = history[-1]
-    if not isinstance(row, dict) or row.get("role") != "user" or row.get("content") != user_message:
+    if not isinstance(row, dict) or row.get("role") != "user" or not same_message(row.get("content"), user_message):
         return None
     data = row.get("display_metadata")
     # Accepted direct submissions carry two distinct host-minted IDs and a viewer owner UUID.

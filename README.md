@@ -33,9 +33,10 @@ In a new chat, ask “What did you say you’d do?” Open the cited Original in
 - Texts that Hermes writes itself, such as `/goal` reminders and the prompt behind `/plan`, are no longer
   saved as your words.
 - The content of a file that you name with `@file:` is no longer saved with your words.
-- A correction typed while Hermes answers no longer switches memory off. **Route changes** below names the one
-  exception.
-- When Brain cannot recognize a typed message, it writes one line to the Hermes log.
+- The first time you type while Hermes answers in a profile, Hermes writes a tip into its settings file, and
+  memory asks for approval once more. After that, a correction typed during an answer leaves memory on.
+- Brain writes one line to the Hermes log when a changed settings file switches memory off. It also writes one,
+  once per running Hermes, when Hermes marks a typed message in a way that Brain does not know.
 
 To update, run the three commands above again and add `--force` to the last one. After the update
 run `hermes gateway stop`, then open Hermes again. Hermes keeps running in the background after you close

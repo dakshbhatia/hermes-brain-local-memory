@@ -16,6 +16,9 @@ from uuid import uuid4
 SESSION = "local-" + "a" * 64
 OWNER = f"uid:{os.getuid()}"
 METADATA = {"submission_id": "c" * 32, "gateway_input_owner": "735a7251-500e-54f6-b581-0ee03013f48f"}
+# What Hermes 0.23.6 to 1.1.1 puts in front of the first message after /model, with an empty line between.
+MODEL_NOTE = ("[Note: model was just switched from kite-large to kite-small via Kites. "
+              "Adjust your self-identification accordingly.]")
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("brain_foreground", ROOT / "__init__.py")
 plugin = importlib.util.module_from_spec(spec)
@@ -51,6 +54,7 @@ class Foreground(unittest.TestCase):
         self.hooks["post_api_request"](**request, finish_reason="stop", assistant_content_chars=2,
                                       assistant_tool_call_count=0,
                                       response=dict(finish_reason="stop", assistant_message=reply))
+        self.hooks["transform_llm_output"](**turn, response_text="OK")
         self.hooks["post_llm_call"](**turn, user_message=text, assistant_response="OK", conversation_history=[row, reply])
 
     def test_recognizes_route_before_approval_and_saves_after(self):
@@ -92,6 +96,7 @@ class Foreground(unittest.TestCase):
             "[Continuing toward your standing goal]\nGoal: name the bows",
             "[Continuing toward your standing goal — a quality gate failed]\nGoal: name the bows",
             "[Checking the blocker on your paused goal]\nGoal: name the bows",
+            "[Goal set] Continue with the goal you were just given; there is no need to re-read it.",
             "[Continuing toward this kanban task — judge says it is not done yet]\nTask: name the bows",
             "[The work looks complete, but the task is still open]\nReason: the bows have names",
             "[/loop wakeup #3 — every 5m]\nRecurring task: count the bows",
@@ -131,16 +136,62 @@ class Foreground(unittest.TestCase):
         self.turn(METADATA, text)
         self.assertEqual(self.storage.remember_turn.call_args.args[3], text)
 
+    def test_the_line_of_a_dropped_file_is_cut_before_recall_and_save(self):
+        self.approve()
+        line = "[User attached file: /work/kites/plan [2] of May.txt]"
+        words = "What does this note say?\n\nThe tail is red."
+        with self.assertNoLogs():
+            self.turn(METADATA, f"{line}\n{words}")
+        self.storage.past_reply_topic.assert_called_once_with(words)
+        self.storage.remember_turn.assert_called_once()
+        self.assertEqual(self.storage.remember_turn.call_args.args[3], words)
+        self.assertNotIn("plan [2]", str(self.storage.mock_calls))
+        self.storage.reset_mock()
+        with self.assertNoLogs():
+            for alone in (line, f"{line}\n\n--- Attached Context ---\n\nThe kite shop opens at nine."):
+                self.turn(METADATA, alone)
+        self.assertFalse(self.storage.mock_calls)
+
+    def test_first_message_after_a_change_of_model_is_saved_without_the_note(self):
+        self.approve()
+        once = MODEL_NOTE.replace("Adjust", "This override applies to the next turn only. Adjust")
+        words = "The first message on the other model."
+        for note, text in ((MODEL_NOTE, words), (once, words), (MODEL_NOTE, "[User attached file: /work/a.txt]\n" + words)):
+            with self.subTest(note=note, text=text), self.assertNoLogs():
+                self.storage.reset_mock()
+                self.turn(METADATA, text, content=f"{note}\n\n{text}")
+                self.storage.past_reply_topic.assert_called_once_with(words)
+                self.storage.remember_turn.assert_called_once()
+                self.assertEqual(self.storage.remember_turn.call_args.args[3], words)
+                self.storage.remember_reply.assert_called_once()
+                self.assertNotIn("kite-small", str(self.storage.mock_calls))
+
+    def test_a_row_with_anything_else_beside_the_typed_words_is_not_saved(self):
+        self.approve()
+        text = "The first message on the other model."
+        for content in (MODEL_NOTE, f"{MODEL_NOTE}\n{text}", f"{MODEL_NOTE} {text}", f"{MODEL_NOTE}\n\n\n{text}",
+                        f"{MODEL_NOTE}\n\nMore.\n\n{text}", f"More.\n\n{MODEL_NOTE}\n\n{text}",
+                        f"{MODEL_NOTE}\n\n{text} More.", f"{MODEL_NOTE}\n\n{MODEL_NOTE}\n\n{text}",
+                        f"[Note: model was just switched from a to b.]\n\n{text}", f"[Note: something else.]\n\n{text}",
+                        [dict(type="text", text=f"{MODEL_NOTE}\n\n{text}")], None):
+            with self.subTest(content=content), self.assertNoLogs():
+                self.turn(METADATA, text, content=content)
+        self.assertFalse(self.storage.mock_calls or self.usage.mock_calls)
+
     def test_a_person_can_type_a_bracket(self):
         self.approve()
         for text in ("[/plan B] Call the harbor.", "[Heartbeat] The monitor is loud.", "[System notes] Where are they?",
                      "[Continuing toward the harbor] We tie the kite there.", "[User messages] need a new title.",
                      "[IMPORTANT: The user has left] is a bad title.", "[/loop] is a nice word.", "[x] Buy the string.",
-                     "Set up the 'red' kite for me.", "Why did it say [System note: hello]?"):
+                     "Set up the 'red' kite for me.", "Why did it say [System note: hello]?",
+                     "[Goal set] by friday", "[Heartbeat monitor] reads one hundred",
+                     "[User attached file: what does that mean?]", "[User attached file: /work/a.txt] is what I see.",
+                     "What is this line?\n[User attached file: /work/a.txt]\nI did not type it."):
             with self.subTest(text=text), self.assertNoLogs():
                 self.storage.reset_mock()
                 self.turn(dict(METADATA, presentation="user"), text)
                 self.storage.remember_turn.assert_called_once()
+                self.assertEqual(self.storage.remember_turn.call_args.args[3], text)
 
     def test_rows_hermes_marks_as_its_own_are_silent(self):
         with self.assertNoLogs():
