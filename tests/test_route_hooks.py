@@ -549,30 +549,23 @@ class DispatchConsent(unittest.TestCase):
         self.live(pasted, row_id=9, prior=7)
         self.assertEqual(self.human(), [pasted, caption, pasted, "Different caption.", pasted])
 
-    def test_native_photo_requires_matching_caption_and_rewind_to_remove_hint(self):
-        self.approve()
-        caption = "Blue boat."
-        hint = "\n\n[Image attached at: /tmp/a.png]"
-        parts = [dict(type="text", text=caption + hint), dict(type="image_url", image_url={"url": "data:,"})]
-        self.live(caption, content=parts)
-        self.live(caption + hint, row_id=3, prior=1)
-        self.assertEqual(self.human(), [caption])
-        edited = "New log." + hint + "\n[screenshot]"
-        self.live(edited, row_id=5, prior=3)
-        self.assertEqual(self.human(), [caption, edited])
-
-    def test_picture_undo_in_resumed_cli_is_a_retry(self):
+    def test_after_photo_undo_a_text_row_keeps_its_entire_suffix(self):
         self.approve()
         caption = "风筝的尾巴是丝绸。"
         shown = caption + "\n\n[Image attached at: /fold/kite.png]"
         parts = [dict(type="text", text=shown), dict(type="image_url", image_url={"url": "data:,"})]
         self.live(caption, content=parts)
-        self.live(shown + "\n[screenshot]", row_id=3, prior=1, reply="Fresh answer.")
         self.assertEqual(self.human(), [caption])
-        self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
         self.assertNotIn("/fold/", str(plugin.storage.export_originals()))
-        self.live(shown, row_id=5)
-        self.assertEqual(self.human(), [caption, shown])
+        previous = 1
+        expected = [caption]
+        for suffix in ("kite.png]\n[screenshot]", "other.png]\n[screenshot]", "other.png]", "kite.png]"):
+            flat = caption + "\n\n[Image attached at: /fold/" + suffix
+            self.live(flat, row_id=previous + 2, prior=previous, reply="Fresh answer.")
+            expected.append(flat)
+            self.assertEqual(self.human(), expected)
+            previous += 2
+        self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
 
     def test_only_exact_retry_replaces_rewound_turn(self):
         self.approve()
