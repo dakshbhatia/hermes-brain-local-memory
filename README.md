@@ -1,14 +1,16 @@
-# Local memory for Hermes Agent
+# Brain gives Hermes Agent local memory across chats
 
-Brain lets you open a message from an earlier Hermes chat and see exactly who said what.
+> Deliver the walnut desk to Harbour Lane. Ring twice.
+>
+> Mill Road instead.
 
-Suppose you and Hermes planned a picnic. In a new chat, you ask, “What did you say you’d do?” If Brain finds the promise, it gives you a link to the original reply. Follow it to the dashboard, where you can read the reply and open your question.
+The driver needs two words from each message. **Mill Road. Ring twice.**
 
-After you approve, Brain saves new messages and final replies from your personal terminal chats on this device. Brain keeps the saved words out of the model’s input. You don’t need a Brain account or API key.
+Ask Hermes about the desk in a new chat. Brain adds links to matching messages below the reply. Open a link to read the original.
 
 ## Install
 
-Use Hermes Agent 0.23.6 or later on macOS or Linux.
+Use Hermes Agent 0.23.6 or later on macOS or Linux. You don’t need a Brain account or API key.
 
 ```sh
 hermes plugins install brain-local-memory --enable
@@ -19,11 +21,27 @@ The [Hermes catalog](https://github.com/NousResearch/hermes-agent/blob/main/plug
 ## Add Brain
 
 1. Open a personal Hermes terminal chat. Say **Give yourself memory for our next chat** and let Hermes finish replying. Brain uses the completed request to identify your model provider. It leaves this first exchange out of the archive.
-2. Open that profile’s dashboard and choose **Add Brain**. Review the provider, endpoint and transport. Together they identify the route your messages take. Select **Approve** to save new messages and final replies. [Usage counts](#usage-counts) are optional and off by default.
-3. Ask “What job will you take on for our picnic?” Wait for a complete answer. In a new chat on the same route, ask “What did you say you’d do?”
-4. Follow the **Original** link to **Brain Local Memory**. If the terminal shows the link as text, paste just its citation (`⟨B-…⟩`) into the dashboard and choose **Open Original**. Choose **Open the user’s message** to see the question behind a reply when available.
+2. Open that profile’s dashboard and choose **Add Brain**. Review the provider, endpoint and transport. Together they identify the route your messages take. Select **Approve**. [Usage counts](#usage-counts) are optional and off by default.
 
-Hermes may stream a draft first. When Brain finds a matching promise, the final reply points to the Original. Other answers can show up to three related links. Read the message to check who made a promise, especially if someone quoted another speaker.
+With your approval, Brain saves new messages and final replies on this device and keeps saved quotes out of your model’s input.
+
+## Try it in two chats
+
+Send the two messages above in a personal terminal chat, one at a time. Wait for Hermes to finish each reply.
+
+Start a new chat on the same route and ask where to send the driver.
+
+> Where should the walnut desk go instead? What should the driver do at the door?
+
+Look below the final reply for **Original** links. “Walnut desk” helps Brain find the order. “Instead” helps it find the change. If you see only the order, ask “What did I say instead?”
+
+Follow each link to **Brain Local Memory**. The second message changes the address. The first still tells the driver to ring twice.
+
+If the terminal shows a link as text, paste just its citation (`⟨B-…⟩`) into the dashboard and choose **Open Original**.
+
+### Who made a promise?
+
+Ask “What did you say you’d do?” Hermes may stream a draft first. When Brain finds a matching promise, the final reply points to the Original. Choose **Open the user’s message** to see the question behind a reply when available. Check who made the promise, especially if someone quoted another speaker. Other answers can show up to three related links.
 
 ## Manage your messages
 
