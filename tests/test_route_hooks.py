@@ -610,6 +610,41 @@ class DispatchConsent(unittest.TestCase):
             previous += 2
         self.assertIn("Fresh answer.", str(plugin.storage.export_originals()))
 
+    def test_same_route_model_recovery_in_the_middle_of_an_active_chat(self):
+        self.approve()
+        first = self.live("The ferry boards at the west slip.")
+        note = "[Note: model was just switched from x to y via z. Adjust your self-identification accordingly.]\n\n"
+        text = "The west slip is closed. Use the east one."
+        second = self.live(text, content=note + text, row_id=3, history=[first], rejected=True)
+        self.live("What changed?", row_id=5, history=[first, second])
+        self.assertEqual(self.human(), ["The ferry boards at the west slip.", text, "What changed?"])
+        self.assertTrue(plugin.storage.status()["enabled"])
+
+    def test_same_caption_after_a_native_two_image_or_audio_rewind(self):
+        self.approve()
+        pairs = [
+            ("The higher bridge.", "[Image attached at: /fold/a.png]\n[Image attached at: /fold/b.png]",
+             [dict(type="image_url", image_url={"url": "data:,"}) for _ in range(2)]),
+            ("Hear the bell.", "[Audio attached at: /fold/c.wav]",
+             [dict(type="input_audio", input_audio={"data": "YWJj", "format": "wav"})]),
+        ]
+        for n, (caption, hint, parts) in enumerate(pairs):
+            row = 4 * n + 1
+            content = [dict(type="text", text=caption + "\n\n" + hint), *parts]
+            self.live(caption, content=content, row_id=row)
+            self.live(caption, content=content, row_id=row + 2, prior=row, reply="Revised.")
+        self.assertEqual(self.human(), [p[0] for p in pairs])
+        self.assertNotIn("/fold/", str(plugin.storage.export_originals()))
+
+    def test_a_typed_continuation_of_the_goal_notice_survives(self):
+        self.approve()
+        prefix = "[Goal set] Continue with the goal you were just given"
+        typed = [prefix + " in the blue notebook.", prefix + "; the departure has changed."]
+        self.live(prefix + "; there is no need to re-read it.")
+        for index, text in enumerate(typed):
+            self.live(text, row_id=3 + index * 2)
+        self.assertEqual(self.human(), typed)
+
     def test_only_exact_retry_replaces_rewound_turn(self):
         self.approve()
         first = self.live("Ordinary fold.")
