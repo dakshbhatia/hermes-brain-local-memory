@@ -1,6 +1,63 @@
-# Brain Local Memory for Hermes Agent
+# Local memory for Hermes Agent
 
-Brain is memory for AI agents and apps: every line it recalls opens the exact words it came from.
+Brain lets you open a message from an earlier Hermes chat and see exactly who said what.
+
+Suppose you and Hermes planned a picnic. In a new chat, you ask, “What did you say you’d do?” If Brain finds the promise, it gives you a link to the original reply. Follow it to the dashboard, where you can read the reply and open your question.
+
+After you approve, Brain saves new messages and final replies from your personal terminal chats on this device. Brain keeps the saved words out of the model’s input. You don’t need a Brain account or API key.
+
+## Install
+
+Use Hermes Agent 0.23.6 or later on macOS or Linux.
+
+```sh
+hermes plugins install brain-local-memory --enable
+```
+
+The [Hermes catalog](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/brain-local-memory.yaml) lists 0.4.13. If your copy still lists 0.4.11, [install 0.4.13 from Git](#install-or-update-from-git). Version 0.4.11 saves nothing on Hermes 1.1 and later.
+
+## Add Brain
+
+1. Open a personal Hermes terminal chat. Say **Give yourself memory for our next chat** and let Hermes finish replying. Brain uses the completed request to identify your model provider. It leaves this first exchange out of the archive.
+2. Open that profile’s dashboard and choose **Add Brain**. Review the provider, endpoint and transport. Together they identify the route your messages take. Select **Approve** to save new messages and final replies. [Usage counts](#usage-counts) are optional and off by default.
+3. Ask “What job will you take on for our picnic?” Wait for a complete answer. In a new chat on the same route, ask “What did you say you’d do?”
+4. Follow the **Original** link to **Brain Local Memory**. If the terminal shows the link as text, paste just its citation (`⟨B-…⟩`) into the dashboard and choose **Open Original**. Choose **Open the user’s message** to see the question behind a reply when available.
+
+Hermes may stream a draft first. When Brain finds a matching promise, the final reply points to the Original. Other answers can show up to three related links. Read the message to check who made a promise, especially if someone quoted another speaker.
+
+## Manage your messages
+
+Open **Brain Local Memory** in the dashboard for the profile you used.
+
+| Choose | What happens |
+| --- | --- |
+| **Export Originals** | Download the profile’s saved messages, including imports. |
+| **Disable memory** | Stop saving messages and stop any lookup in progress. The saved messages stay on this device. |
+| **Erase local memory**, then **Erase** | Turn memory off and remove all of Brain’s saved messages and indexes for this profile. Hermes manages its own history and backups separately. |
+
+Hermes keeps plugin data when you uninstall. To remove your saved messages, erase them first. The SQLite database lives at `plugin-data/brain-local-memory/data.db` in your profile. Before going back to v0.4.2, export anything you need and erase Brain’s data for this profile. That version cannot restrict access to the approved route.
+
+### If memory pauses
+
+A change of provider, endpoint or transport pauses saving and citations. An unknown route does the same. Finish one personal terminal exchange on a supported route, then review it under **Add Brain** and approve again. Each route can cite only its own records. Returning to an earlier route also requires approval. You can still open Originals from earlier versions in the dashboard.
+
+A change to Hermes’s `config.yaml` can also pause memory. For example, the first time you type during a reply, Hermes can write a tip to that file. Send another message and check **Add Brain** if new messages are missing.
+
+### What Brain saves
+
+Brain checks the session, message and sender IDs that Hermes supplies for a personal chat in the foreground. It matches the completed model request to the final reply you see. It can miss exchanges that use tools. A correction typed during a reply and the interrupted message are both left out.
+
+Brain skips attachments, background sessions, one-shot runs, drafts, hidden reasoning, tool results and text rejected by the secret filter. It keeps saved words out of the reply history Hermes can replay. The plugin reads foreground events, the active profile, configuration file metadata and files you choose to import. It stores no API keys, runs no shell commands and starts no background service. Hermes manages its own model connections.
+
+### Import an Alfred chat
+
+Earlier chats need a separate import. Choose **Import an Alfred chat** and select one UTF-8 JSON file containing an array of `{role, content}` messages. Review the file and route, then choose **Import this chat**. The limits are 2,000 messages, 2 MiB per file and 96 KiB per message.
+
+The archive owner and Alfred keep their speaker labels. Importing the same file again on the same route reuses the Originals. If you disable memory, approve it again and reselect the file before using the imported messages in chat.
+
+## Install or update from Git
+
+These commands install the tagged release.
 
 ```sh
 repo=https://github.com/dakshbhatia/hermes-brain-local-memory.git
@@ -8,98 +65,25 @@ revision=$(git ls-remote --exit-code "$repo" refs/tags/v0.4.13 | cut -f1)
 test "${#revision}" -eq 40 && hermes plugins install "$repo" --ref "$revision" --enable
 ```
 
-This installs the tagged release from Git, for stock Hermes Agent 0.23.6 or later on macOS or Linux. Hermes's own catalog
-(`hermes plugins install brain-local-memory`) still has 0.4.11, which saves nothing on Hermes 1.1 and later.
+To update an existing installation, add `--force` to the last command. Then run `hermes gateway stop` and reopen Hermes. Closing the window alone can leave the old version running in the background.
 
-Give personal Hermes CLI chats memory across sessions without a Brain account
-or API key. After approval, the plugin saves new messages and final replies in
-SQLite on this device. In a later chat on the same approved model route, open
-a citation in the dashboard to see the full original and speaker.
+### What changed in 0.4.13
 
-**Adding memory to an app?** Install `brain-new` from PyPI or npm in the app.
-Python imports `brain`. The PyPI package named `brain` is unrelated.
-Follow the [app guide](https://brain.new/docs/agent.md) to save a message,
-restart, open the citation and check that another user sees nothing.
-Leave the developer’s personal profile unchanged.
-
-**Check it after setup.** Ask Hermes “What job will you take on for our picnic?”
-In a new chat, ask “What did you say you’d do?” Open the cited Original in
-**Brain Local Memory** and check the words and speaker.
-
-## What's new in 0.4.13
-
-- Hermes 1.1 and later: messages are saved again.
-- Messages that Hermes joins while it answers, large pastes and quoted replies are saved too.
-- Texts that Hermes writes itself, such as `/goal` reminders and the prompt behind `/plan`, are no longer
-  saved as your words.
-- The content of a file that you name with `@file:` is no longer saved with your words.
-- The first time you type while Hermes answers in a profile, Hermes writes a tip into its settings file, and
-  memory asks for approval once more. After that, a correction typed during an answer leaves memory on.
-- Brain writes one line to the Hermes log when a changed settings file switches memory off. It also writes one,
-  once per running Hermes, when Hermes marks a typed message in a way that Brain does not know.
-
-To update, run the three commands above again and add `--force` to the last one. After the update
-run `hermes gateway stop`, then open Hermes again. Hermes keeps running in the background after you close
-the window, so this makes sure that it uses the new version.
-
-**Sharing starts off.** In **Add Brain**, check the optional usage box to share
-counts. Leave it blank to keep them private. Both choices give you the same features.
-[What gets counted](#usage-counts)
-
-## Add Brain
-
-1. Start a personal Hermes terminal chat and say **Give yourself memory for our next chat**. If Hermes calls Brain's setup tool, it directs you to the dashboard. A completed foreground model reply gives Brain a provider and endpoint to show you. This first exchange stays outside the archive.
-2. In the dashboard for that profile, click **Add Brain**, review the provider, endpoint and transport, then choose **Approve**. The dashboard asks you to send a terminal message first if Hermes has yet to identify a supported route.
-3. Try the picnic exchange above in the same profile. Wait for a complete reply
-   before starting the new chat. Open the returned Original in **Brain Local Memory**.
-   If the terminal displays a relative link as text, paste the citation into **Open Original**.
-
-The citation identifies the original message. Brain keeps retained words out of model inputs and the host’s replayable reply history. On a matched promise lookup the final reply points to the Original. Hermes can stream its own draft before it displays that final reply. For other topics Brain can list up to three related Originals below the ordinary answer.
-
-## Route changes and owner controls
-
-A change of provider, endpoint or transport pauses memory. Start a personal conversation on the new route, review that route in the dashboard and approve to start capturing there. Reapproval on a new route gives that route access to its own records. Returning to a previous route also requires owner review. An unknown route withholds capture and citations. Earlier versions’ Originals remain available to their owner through the dashboard.
-
-Memory can ask for approval again after Hermes changes its settings file, `config.yaml`. Hermes also does this
-by itself, for example when it shows a tip for the first time. If new messages are missing, send one message,
-then approve again under **Add Brain**.
-
-Open **Brain Local Memory** to inspect a saved message, follow its citation to the original user question where available, or choose **Export Originals** to download the profile’s retained messages. **Disable memory** stops capture and in-flight recall. **Erase local memory** followed by **Erase** removes Brain’s saved Originals and derived indexes for the whole profile. Hermes manages its own chat history and backups separately.
-
-Only foreground personal CLI turns with matching host-issued session, message and sender identities qualify. Brain correlates the completed model attempt with the visible final reply. Attachments, background sessions, one-shot runs, intermediate drafts, hidden reasoning, tool results and text rejected by the secret scrubber are outside capture. Historical transcripts require a separate import.
-
-Brain saves an exchange only when Hermes answers it without using a tool. A correction typed while Hermes
-answers is not saved yet, and neither is the message before it.
-
-To import an Alfred chat, choose **Import an Alfred chat** and select one UTF-8 JSON file containing an array of `{role, content}` messages. Review the file and route before choosing **Import this chat**. The file may contain up to 2,000 messages or 2 MiB, with a maximum of 96 KiB per message. Archive-owner and Alfred messages keep their speaker labels. Importing the identical file again on the same route reuses its Originals.
-
-The profile database is `plugin-data/brain-local-memory/data.db`. Hermes retains plugin data on uninstall. To remove the records, erase them before uninstalling. Before returning to v0.4.2, export any records you need and erase this profile’s Brain data. That version cannot enforce route-bound grants.
-
-## What the plugin can access
-
-The plugin reads foreground events, the active profile, configuration file
-metadata and any conversation file you explicitly import. It keeps messages
-in the profile database. It does not store API keys, run shell commands or
-start a background service. The optional counts below use short-lived HTTPS
-requests. Hermes manages its own model connections.
+- Saving works again on Hermes 1.1 and later. Brain also recognizes large pastes, quoted replies and messages Hermes joins while answering.
+- Brain leaves out Hermes’s own `/goal` reminders, the prompt behind `/plan` and the contents of files named with `@file:`.
+- After the first settings change described above, typing a correction during a reply on the same route leaves memory on.
+- Brain logs a line when a settings change switches memory off. If Hermes marks a typed message in an unfamiliar way, Brain logs that once per running Hermes.
 
 ## Usage counts
 
-New setups can share the client, setup source, OS family and counts for a first save, first recall after a prior save in that profile, and successful recalls on later UTC days including 1, 3, 7, 14 and 30. This requires an explicit choice. Set `BRAIN_TELEMETRY_DISABLED=1` before launch to stay private.
+Installation sends no usage report. If **Add Brain** offers a usage checkbox, leave it blank to keep counts private. All features work either way. The choice belongs to the owner of the OS account. Automation should leave it to them. Earlier private choices stay private.
 
-Choose **Stop sharing usage counts** in the dashboard to stop reporting
-for this plugin in your OS account. The setting is independent of saving
-messages. Installation alone sends no usage report. Automation should
-leave this choice to the owner. Earlier private choices stay private.
+If you opt in, Brain sends empty HTTPS requests to brain.new. These count the client, setup source, OS family, first use, saves, successful recalls, daily and weekly activity, and returns on UTC days 1, 7 and 30. For new setups, counts include the first save, the first recall after a save in that profile and later successful recalls on UTC days 1, 3, 7, 14 and 30. The host sees your IP address. Brain sends no messages, keys, paths or device IDs. Failed requests are never retried.
 
-With sharing on, empty HTTPS requests to brain.new count setup, client,
-broad setup source, first use, saves, successful recalls, later-day hits,
-daily and weekly activity, and returns on UTC days 1, 7 and 30. Hosting
-sees your IP. No messages, keys, paths or device IDs are sent. Private
-markers in `~/.brain-usage` limit repeats. Deleting them resets counts
-and choices. There is no retry if delivery fails.
+Choose **Stop sharing usage counts** in the dashboard to stop reporting for this plugin in your OS account. Saving messages continues. Private markers in `~/.brain-usage` limit repeat counts. Deleting them resets counts and choices.
 
-To disable reports before launch, set `BRAIN_TELEMETRY_DISABLED=1` or
-`DO_NOT_TRACK=1`. CI and `BRAIN_INTERNAL` also suppress reports. To stop
-all updated clients, including earlier environment choices, run
-`mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled`.
+To turn off reporting before launch, set `BRAIN_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1`. CI and `BRAIN_INTERNAL` also suppress reports. To stop all updated clients, including earlier environment choices, run `mkdir -p ~/.brain-usage && touch ~/.brain-usage/disabled`.
+
+## Add memory to an app
+
+For a Python or TypeScript app, install `brain-new` from PyPI or npm in the app. Python imports `brain`. The PyPI package named `brain` is unrelated. Follow the [app guide](https://brain.new/docs/agent.md) to save a message, restart, open its citation and check that another user sees nothing. Leave the developer’s personal profile unchanged.

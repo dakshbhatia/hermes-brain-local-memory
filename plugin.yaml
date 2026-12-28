@@ -1,7 +1,7 @@
 name: brain-local-memory
 version: 0.4.13
 requires_hermes: ">=0.23.6"
-description: Locally save and cite new personal terminal messages and final Hermes replies after dashboard consent.
+description: After dashboard approval, save personal Hermes terminal messages and final replies on this device. Open a citation in a later chat to read the original.
 author: Brain
 provides_hooks: [pre_llm_call, pre_api_request, post_api_request, api_request_error, transform_llm_output, post_llm_call]
 provides_tools: [brain_add_memory]
